@@ -164,7 +164,7 @@ class ApprovalManager:
             True if approved, False if not found
         """
         request = self.requests.get(request_id)
-        if not request:
+        if not request or request.status != ApprovalStatus.PENDING:
             return False
 
         request.status = ApprovalStatus.APPROVED
@@ -190,7 +190,7 @@ class ApprovalManager:
             True if denied, False if not found
         """
         request = self.requests.get(request_id)
-        if not request:
+        if not request or request.status != ApprovalStatus.PENDING:
             return False
 
         request.status = ApprovalStatus.DENIED

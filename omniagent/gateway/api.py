@@ -7,7 +7,7 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import yaml
 from aiohttp import web
@@ -262,6 +262,7 @@ class APIContext:
     config: Optional["OmniAgentConfig"] = None
     channel_manager: Optional["ChannelManager"] = None
     config_path: Optional[Path] = None
+    on_approval_resolved: Optional[Callable[[str, str], Awaitable[None]]] = None
     start_time: float = field(default_factory=time.time)
 
 
@@ -784,7 +785,12 @@ async def approve_request(request: web.Request) -> web.Response:
         return web.json_response({"error": "Approval manager not available"}, status=503)
 
     req_id = request.match_info["request_id"]
-    ctx.agent.approval_manager.approve(req_id)
+    if req_id not in ctx.agent.approval_manager.requests:
+        return web.json_response({"error": "Approval request not found"}, status=404)
+    if not ctx.agent.approval_manager.approve(req_id):
+        return web.json_response({"error": "Approval request already resolved"}, status=409)
+    if ctx.on_approval_resolved is not None:
+        await ctx.on_approval_resolved(req_id, "approve")
     return web.json_response({"status": "approved"})
 
 
@@ -795,7 +801,12 @@ async def deny_request(request: web.Request) -> web.Response:
         return web.json_response({"error": "Approval manager not available"}, status=503)
 
     req_id = request.match_info["request_id"]
-    ctx.agent.approval_manager.deny(req_id)
+    if req_id not in ctx.agent.approval_manager.requests:
+        return web.json_response({"error": "Approval request not found"}, status=404)
+    if not ctx.agent.approval_manager.deny(req_id):
+        return web.json_response({"error": "Approval request already resolved"}, status=409)
+    if ctx.on_approval_resolved is not None:
+        await ctx.on_approval_resolved(req_id, "deny")
     return web.json_response({"status": "denied"})
 
 

@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import re
+import secrets
 import time
 from pathlib import Path
 from typing import Dict, Optional, TYPE_CHECKING
@@ -74,6 +76,7 @@ class GatewayServer:
             session_manager=self.session_manager,
             config=self.config,
             config_path=self.config_path,
+            on_approval_resolved=self._broadcast_approval_resolved,
         )
         self.app["api_ctx"] = self.ctx
         self.app.router.add_routes(create_api_router(self.ctx))
@@ -254,13 +257,41 @@ class GatewayServer:
             await ws.send_json({"error": "Message handling failed"})
 
     async def web_ui_handler(self, request: web.Request) -> web.Response:
-        """Serve the web chat UI."""
+        """Serve the web chat UI with nonce-based CSP and security headers."""
         html_path = Path(__file__).parent / "web_ui.html"
+        nonce = secrets.token_urlsafe(16)
         try:
-            html = html_path.read_text(encoding="utf-8")
+            html = html_path.read_text(encoding="utf-8").replace("__CSP_NONCE__", nonce)
         except FileNotFoundError:
             html = "<h1>OmniAgent Web UI not found</h1>"
-        return web.Response(text=html, content_type="text/html", charset="utf-8")
+
+        raw_host = request.headers.get("Host", "").strip()
+        if raw_host and re.fullmatch(r"[A-Za-z0-9.\[\]:-]{1,255}", raw_host):
+            connect_src = f"'self' ws://{raw_host} wss://{raw_host}"
+        else:
+            connect_src = "'self'"
+
+        headers = {
+            "Content-Security-Policy": (
+                f"default-src 'self'; "
+                f"script-src 'nonce-{nonce}'; "
+                f"style-src 'self' 'unsafe-inline'; "
+                f"connect-src {connect_src}; "
+                f"img-src 'self' data:; "
+                f"object-src 'none'; "
+                f"base-uri 'none'; "
+                f"frame-ancestors 'none'"
+            ),
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "no-referrer",
+        }
+        return web.Response(
+            text=html,
+            content_type="text/html",
+            charset="utf-8",
+            headers=headers,
+        )
 
     async def health_handler(self, request: web.Request) -> web.Response:
         """
@@ -353,23 +384,41 @@ class GatewayServer:
             logger.error("http_message_error", error=str(e))
             return web.json_response({"error": "Internal server error"}, status=500)
 
+    async def _broadcast_approval_resolved(self, request_id: str, decision: str) -> None:
+        """Broadcast an approval resolution event to all connected WebSocket clients."""
+        payload = {
+            "type": "approval_resolved",
+            "request_id": request_id,
+            "decision": decision,
+        }
+        for ws in list(self.connections.values()):
+            if ws.closed:
+                continue
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                pass
+
     def _setup_approval_events(self, agent: "ReflexionAgent") -> None:
         """Subscribe to approval events and push to WebSocket clients."""
 
         from omniagent.agents.events import AgentEvent, EventType
 
-        def on_approval_requested(event: AgentEvent):
+        async def on_approval_requested(event: AgentEvent) -> None:
             """Push approval request to all connected WebSocket clients."""
+            payload = {
+                "type": "approval_required",
+                "request_id": event.data["request_id"],
+                "tool": event.data["tool"],
+                "params": event.data.get("params", {}),
+                "description": event.data.get("description", ""),
+                "risk_level": event.data.get("risk_level", "medium"),
+            }
             for ws in list(self.connections.values()):
+                if ws.closed:
+                    continue
                 try:
-                    asyncio.create_task(ws.send_json({
-                        "type": "approval_required",
-                        "request_id": event.data["request_id"],
-                        "tool": event.data["tool"],
-                        "params": event.data.get("params", {}),
-                        "description": event.data.get("description", ""),
-                        "risk_level": event.data.get("risk_level", "medium"),
-                    }))
+                    await ws.send_json(payload)
                 except Exception:
                     pass
 
@@ -388,25 +437,20 @@ class GatewayServer:
         request_id = payload.get("request_id", "")
         decision = payload.get("decision", "")
 
+        updated = False
         if decision == "approve":
-            self.agent.approval_manager.approve(request_id)
-            logger.info("approval_approved_via_ws",
-                        request_id=request_id, connection_id=connection_id)
+            updated = self.agent.approval_manager.approve(request_id)
+            if updated:
+                logger.info("approval_approved_via_ws",
+                            request_id=request_id, connection_id=connection_id)
         elif decision == "deny":
-            self.agent.approval_manager.deny(request_id)
-            logger.info("approval_denied_via_ws",
-                        request_id=request_id, connection_id=connection_id)
+            updated = self.agent.approval_manager.deny(request_id)
+            if updated:
+                logger.info("approval_denied_via_ws",
+                            request_id=request_id, connection_id=connection_id)
 
-        # Notify all clients that approval was resolved
-        for ws in list(self.connections.values()):
-            try:
-                asyncio.create_task(ws.send_json({
-                    "type": "approval_resolved",
-                    "request_id": request_id,
-                    "decision": decision,
-                }))
-            except Exception:
-                pass
+        if updated:
+            await self._broadcast_approval_resolved(request_id, decision)
 
     async def start(self) -> None:
         """Start the gateway server."""

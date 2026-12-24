@@ -595,27 +595,27 @@ body {
     <h1><span class="icon">&#x1f9e0;</span> OmniAgent</h1>
   </div>
   <div class="nav-section">
-    <div class="nav-item active" data-panel="chat" onclick="switchPanel('chat')">
+    <div class="nav-item active" data-panel="chat">
       <span class="nav-icon">&#x1f4ac;</span> Chat
     </div>
-    <div class="nav-item" data-panel="sessions" onclick="switchPanel('sessions')">
+    <div class="nav-item" data-panel="sessions">
       <span class="nav-icon">&#x1f4cb;</span> Sessions
     </div>
-    <div class="nav-item" data-panel="skills" onclick="switchPanel('skills')">
+    <div class="nav-item" data-panel="skills">
       <span class="nav-icon">&#x1f3af;</span> Skills
     </div>
-    <div class="nav-item" data-panel="tools" onclick="switchPanel('tools')">
+    <div class="nav-item" data-panel="tools">
       <span class="nav-icon">&#x1f527;</span> Tools
     </div>
   </div>
   <div class="nav-section">
-    <div class="nav-item" data-panel="settings" onclick="switchPanel('settings')">
+    <div class="nav-item" data-panel="settings">
       <span class="nav-icon">&#x2699;</span> Settings
     </div>
-    <div class="nav-item" data-panel="dashboard" onclick="switchPanel('dashboard')">
+    <div class="nav-item" data-panel="dashboard">
       <span class="nav-icon">&#x1f4ca;</span> Dashboard
     </div>
-    <div class="nav-item" data-panel="approvals" onclick="switchPanel('approvals')">
+    <div class="nav-item" data-panel="approvals">
       <span class="nav-icon">&#x1f6e1;</span> Approvals
       <span class="badge" id="approval-badge" style="display:none">0</span>
     </div>
@@ -644,7 +644,7 @@ body {
     </div>
     <div id="input-bar">
       <textarea id="msg-input" placeholder="Type your message..." rows="1"></textarea>
-      <button class="send-btn" id="send-btn" onclick="send()">&#x27A4;</button>
+      <button class="send-btn" id="send-btn">&#x27A4;</button>
     </div>
     <div class="input-hint">Press Enter to send, Shift+Enter for new line</div>
   </div>
@@ -654,15 +654,15 @@ body {
     <div class="panel-header">
       <h2>Sessions</h2>
       <div class="panel-actions">
-        <button class="btn btn-sm" onclick="panels.sessions.load()">Refresh</button>
+        <button class="btn btn-sm" id="btn-sessions-refresh">Refresh</button>
       </div>
     </div>
     <div class="panel-content" id="sessions-content">
       <div class="session-filters">
-        <button class="btn btn-sm active" data-filter="all" onclick="panels.sessions.setFilter('all', this)">All</button>
-        <button class="btn btn-sm" data-filter="active" onclick="panels.sessions.setFilter('active', this)">Active</button>
-        <button class="btn btn-sm" data-filter="paused" onclick="panels.sessions.setFilter('paused', this)">Paused</button>
-        <button class="btn btn-sm" data-filter="closed" onclick="panels.sessions.setFilter('closed', this)">Closed</button>
+        <button class="btn btn-sm active" data-filter="all">All</button>
+        <button class="btn btn-sm" data-filter="active">Active</button>
+        <button class="btn btn-sm" data-filter="paused">Paused</button>
+        <button class="btn btn-sm" data-filter="closed">Closed</button>
       </div>
       <table class="session-table">
         <thead>
@@ -678,7 +678,7 @@ body {
     <div class="panel-header">
       <h2>Skills</h2>
       <div class="panel-actions">
-        <button class="btn btn-sm" onclick="panels.skills.refresh()">Refresh</button>
+        <button class="btn btn-sm" id="btn-skills-refresh">Refresh</button>
       </div>
     </div>
     <div class="panel-content" id="skills-content">
@@ -692,7 +692,7 @@ body {
     <div class="panel-header">
       <h2>Tools</h2>
       <div class="panel-actions">
-        <button class="btn btn-sm" onclick="panels.tools.load()">Refresh</button>
+        <button class="btn btn-sm" id="btn-tools-refresh">Refresh</button>
       </div>
     </div>
     <div class="panel-content" id="tools-content"></div>
@@ -703,7 +703,7 @@ body {
     <div class="panel-header">
       <h2>Settings</h2>
       <div class="panel-actions">
-        <button class="btn btn-sm" onclick="panels.settings.reloadConfig()">Reload from Disk</button>
+        <button class="btn btn-sm" id="btn-settings-reload">Reload from Disk</button>
       </div>
     </div>
     <div class="panel-content" id="settings-content">
@@ -720,7 +720,7 @@ body {
           </div>
           <div class="form-row">
             <label>Temperature</label>
-            <input type="range" id="cfg-temperature" min="0" max="2" step="0.1" oninput="document.getElementById('cfg-temp-val').textContent=this.value">
+            <input type="range" id="cfg-temperature" min="0" max="2" step="0.1">
             <span class="range-value" id="cfg-temp-val">0.7</span>
           </div>
           <div class="form-row">
@@ -733,7 +733,7 @@ body {
           </div>
           <div class="form-row">
             <label>Reflexion</label>
-            <div class="toggle" id="cfg-reflexion" onclick="this.classList.toggle('active')"></div>
+            <div class="toggle" id="cfg-reflexion"></div>
           </div>
         </div>
       </details>
@@ -755,19 +755,19 @@ body {
         <div class="form-body">
           <div class="form-row">
             <label>Progressive Loading</label>
-            <div class="toggle" id="cfg-progressive-loading" onclick="this.classList.toggle('active')"></div>
+            <div class="toggle" id="cfg-progressive-loading"></div>
           </div>
           <div class="form-row">
             <label>Parallel Execution</label>
-            <div class="toggle" id="cfg-parallel-exec" onclick="this.classList.toggle('active')"></div>
+            <div class="toggle" id="cfg-parallel-exec"></div>
           </div>
           <div class="form-row">
             <label>Security Guard</label>
-            <div class="toggle" id="cfg-security-guard" onclick="this.classList.toggle('active')"></div>
+            <div class="toggle" id="cfg-security-guard"></div>
           </div>
           <div class="form-row">
             <label>Self-Improving</label>
-            <div class="toggle" id="cfg-self-improving" onclick="this.classList.toggle('active')"></div>
+            <div class="toggle" id="cfg-self-improving"></div>
           </div>
         </div>
       </details>
@@ -794,7 +794,7 @@ body {
       </details>
     </div>
     <div class="form-actions-bar">
-      <button class="btn btn-accent" onclick="panels.settings.save()">Save Settings</button>
+      <button class="btn btn-accent" id="btn-settings-save">Save Settings</button>
       <span id="settings-status" style="font-size:12px; color:var(--text-dim); align-self:center;"></span>
     </div>
   </div>
@@ -804,7 +804,7 @@ body {
     <div class="panel-header">
       <h2>Dashboard</h2>
       <div class="panel-actions">
-        <button class="btn btn-sm" onclick="panels.dashboard.load()">Refresh</button>
+        <button class="btn btn-sm" id="btn-dashboard-refresh">Refresh</button>
       </div>
     </div>
     <div class="panel-content" id="dashboard-content">
@@ -817,14 +817,14 @@ body {
     <div class="panel-header">
       <h2>Approval Queue</h2>
       <div class="panel-actions">
-        <button class="btn btn-sm" onclick="panels.approvals.load()">Refresh</button>
+        <button class="btn btn-sm" id="btn-approvals-refresh">Refresh</button>
       </div>
     </div>
     <div class="panel-content" id="approvals-content"></div>
   </div>
 </div>
 
-<script>
+<script nonce="__CSP_NONCE__">
 // ── API Helper ──────────────────────
 const api = {
   async get(path) { const r = await fetch('/api' + path); return { data: await r.json(), ok: r.ok, status: r.status }; },
@@ -848,9 +848,12 @@ function switchPanel(name) {
 }
 
 function escapeHtml(text) {
-  const d = document.createElement('div');
-  d.textContent = text;
-  return d.innerHTML;
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function showToast(msg, type) {
@@ -984,14 +987,16 @@ function showTyping() { typingEl.style.display = 'flex'; }
 function hideTyping() { typingEl.style.display = 'none'; }
 
 // ── Inline Approval ──────────────────────────────────────
+const approvalCards = new Map();
+
 function showApprovalPrompt(data) {
-  const chatMessages = document.getElementById('chatMessages');
+  const container = document.getElementById('chatMessages') || chatEl;
+  const reqId = String(data.request_id ?? '');
   const card = document.createElement('div');
   card.className = 'approval-card';
-  card.id = 'approval-' + data.request_id;
-  card.dataset.requestId = data.request_id;
+  card.dataset.requestId = reqId;
 
-  const paramsStr = typeof data.params === 'object'
+  const paramsStr = typeof data.params === 'object' && data.params !== null
     ? Object.entries(data.params).map(([k, v]) => `${k}: ${v}`).join('\n')
     : String(data.params || '');
   const paramsPreview = paramsStr.length > 200 ? paramsStr.slice(0, 200) + '...' : paramsStr;
@@ -999,62 +1004,104 @@ function showApprovalPrompt(data) {
   const riskColors = { low: '#4caf50', medium: '#ff9800', high: '#f44336' };
   const riskColor = riskColors[data.risk_level] || riskColors.medium;
 
-  card.innerHTML = `
-    <div class="approval-header">
-      <span class="approval-icon">&#128274;</span>
-      <span class="approval-tool">${escapeHtml(data.tool)}</span>
-      <span class="approval-risk-badge" style="background:${riskColor}">${escapeHtml(data.risk_level)}</span>
-    </div>
-    <div class="approval-desc">${escapeHtml(data.description)}</div>
-    <pre class="approval-params">${escapeHtml(paramsPreview)}</pre>
-    <div class="approval-actions">
-      <button class="approval-btn approve" onclick="respondApproval('${data.request_id}','approve')">Approve</button>
-      <button class="approval-btn deny" onclick="respondApproval('${data.request_id}','deny')">Deny</button>
-    </div>
-  `;
-  chatMessages.appendChild(card);
-  chatMessages.scrollTop = chatMessages.scrollHeight;
+  const header = document.createElement('div');
+  header.className = 'approval-header';
+  const icon = document.createElement('span');
+  icon.className = 'approval-icon';
+  icon.textContent = '\u{1F512}';
+  const toolEl = document.createElement('span');
+  toolEl.className = 'approval-tool';
+  toolEl.textContent = String(data.tool ?? '');
+  const riskBadge = document.createElement('span');
+  riskBadge.className = 'approval-risk-badge';
+  riskBadge.style.background = riskColor;
+  riskBadge.textContent = String(data.risk_level ?? '');
+  header.append(icon, toolEl, riskBadge);
+
+  const descEl = document.createElement('div');
+  descEl.className = 'approval-desc';
+  descEl.textContent = String(data.description ?? '');
+
+  const paramsEl = document.createElement('pre');
+  paramsEl.className = 'approval-params';
+  paramsEl.textContent = paramsPreview;
+
+  const actionsEl = document.createElement('div');
+  actionsEl.className = 'approval-actions';
+
+  const approveBtn = document.createElement('button');
+  approveBtn.className = 'approval-btn approve';
+  approveBtn.type = 'button';
+  approveBtn.textContent = 'Approve';
+  approveBtn.addEventListener('click', () => respondApproval(reqId, 'approve'));
+
+  const denyBtn = document.createElement('button');
+  denyBtn.className = 'approval-btn deny';
+  denyBtn.type = 'button';
+  denyBtn.textContent = 'Deny';
+  denyBtn.addEventListener('click', () => respondApproval(reqId, 'deny'));
+
+  actionsEl.append(approveBtn, denyBtn);
+  card.append(header, descEl, paramsEl, actionsEl);
+
+  const existing = approvalCards.get(reqId);
+  if (existing && existing.parentNode) {
+    existing.parentNode.removeChild(existing);
+  }
+  approvalCards.set(reqId, card);
+  container.appendChild(card);
+  container.scrollTop = container.scrollHeight;
   showTyping();
 }
 
-function respondApproval(requestId, decision) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  ws.send(JSON.stringify({ type: 'approval_response', request_id: requestId, decision: decision }));
-  // Update card to show waiting state
-  const card = document.getElementById('approval-' + requestId);
-  if (card) {
-    const actions = card.querySelector('.approval-actions');
-    if (actions) {
-      actions.innerHTML = `<span class="approval-waiting">${decision === 'approve' ? 'Approved' : 'Denied'} &#10003; waiting for agent...</span>`;
-    }
+async function respondApproval(requestId, decision) {
+  const reqId = String(requestId ?? '');
+  const action = decision === 'approve' ? 'approve' : 'deny';
+  const r = await api.post('/approvals/' + encodeURIComponent(reqId) + '/' + action);
+  if (!r.ok) {
+    showToast((r.data && r.data.error) || 'Failed to submit approval decision', 'error');
+    return;
   }
+  updateApprovalCard(reqId, action);
 }
 
 function updateApprovalCard(requestId, decision) {
-  const card = document.getElementById('approval-' + requestId);
-  if (!card) return;
+  const reqId = String(requestId ?? '');
+  const card = approvalCards.get(reqId);
+  approvalCards.delete(reqId);
+  if (!card || !card.isConnected) return;
   const actions = card.querySelector('.approval-actions');
   if (actions) {
     const label = decision === 'approve' ? 'Approved' : 'Denied';
     const color = decision === 'approve' ? '#4caf50' : '#f44336';
-    actions.innerHTML = `<span class="approval-waiting" style="color:${color}">${label} &#10003;</span>`;
+    actions.textContent = '';
+    const span = document.createElement('span');
+    span.className = 'approval-waiting';
+    span.style.color = color;
+    span.textContent = `${label} \u2713`;
+    actions.appendChild(span);
   }
 }
 
 function showActivityHighlights(highlights) {
-  const parts = [];
+  const container = document.getElementById('chatMessages') || chatEl;
+  const nodes = [];
   for (const h of highlights) {
     if (h.type === 'guardian_blocked') {
       // Guardian blocked events: show as plain text messages
       if (h.events) {
         for (const ev of h.events) {
-          const desc = (ev.findings && ev.findings.length) ? ev.findings.join('; ') : ev.risk_level;
-          const t = ev.time || h.time || '';
-          parts.push(`<div class="guardian-blocked-msg" style="color:#f59e0b;margin:4px 0;">${desc}安全问题已被 Guardian 拦截---HyperHarness，${t}</div>`);
+          const desc = (ev.findings && ev.findings.length) ? ev.findings.join('; ') : String(ev.risk_level ?? '');
+          const t = String(ev.time || h.time || '');
+          const msg = document.createElement('div');
+          msg.className = 'guardian-blocked-msg';
+          msg.style.color = '#f59e0b';
+          msg.style.margin = '4px 0';
+          msg.textContent = `${desc}安全问题已被 Guardian 拦截---HyperHarness，${t}`;
+          nodes.push(msg);
         }
       }
     } else {
-      const t = h.time ? `<span class="hl-time">${h.time}</span>` : '';
       let icon = '';
       if (h.type === 'reflections') icon = `💬 反思×${h.count}`;
       else if (h.type === 'guardian') icon = `🛡️ 守卫`;
@@ -1064,15 +1111,24 @@ function showActivityHighlights(highlights) {
       else if (h.type === 'rules_promoted') icon = `📋 规则提升×${h.count}`;
       else if (h.type === 'lessons_extracted') icon = `🧠 教训提取×${h.count}`;
       if (!icon) continue;
-      parts.push(`<span class="hl-badge">${t}${icon}</span>`);
+      const badge = document.createElement('span');
+      badge.className = 'hl-badge';
+      if (h.time) {
+        const timeEl = document.createElement('span');
+        timeEl.className = 'hl-time';
+        timeEl.textContent = String(h.time);
+        badge.appendChild(timeEl);
+      }
+      badge.appendChild(document.createTextNode(icon));
+      nodes.push(badge);
     }
   }
-  if (parts.length) {
+  if (nodes.length) {
     const div = document.createElement('div');
     div.className = 'activity-highlights';
-    div.innerHTML = parts.join('');
-    chatMessages.appendChild(div);
-    chatMessages.scrollTop = chatMessages.scrollHeight;
+    for (const node of nodes) div.appendChild(node);
+    container.appendChild(div);
+    container.scrollTop = container.scrollHeight;
   }
 }
 
@@ -1080,7 +1136,8 @@ async function newSession() {
   const r = await api.post('/sessions', { user_id: 'anonymous', channel_id: 'web' });
   if (!r.ok) return;
   sessionId = r.data.id;
-  chatEl.innerHTML = '';
+  approvalCards.clear();
+  chatEl.textContent = '';
   chatEl.appendChild(welcomeEl);
   welcomeEl.style.display = '';
   inputEl.focus();
@@ -1134,27 +1191,68 @@ const panels = {
       let list = this._all;
       if (this._filter !== 'all') list = list.filter(s => s.state === this._filter);
       list.sort((a, b) => new Date(b.last_active_at) - new Date(a.last_active_at));
-      if (!list.length) { tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--text-dim);padding:24px">No sessions found</td></tr>'; return; }
-      tbody.innerHTML = list.map(s => {
+      tbody.textContent = '';
+      if (!list.length) {
+        const emptyRow = document.createElement('tr');
+        const emptyCell = document.createElement('td');
+        emptyCell.colSpan = 5;
+        emptyCell.style.textAlign = 'center';
+        emptyCell.style.color = 'var(--text-dim)';
+        emptyCell.style.padding = '24px';
+        emptyCell.textContent = 'No sessions found';
+        emptyRow.appendChild(emptyCell);
+        tbody.appendChild(emptyRow);
+        return;
+      }
+      for (const s of list) {
+        const tr = document.createElement('tr');
         const stateClass = s.state === 'active' ? 'badge-success' : s.state === 'paused' ? 'badge-warning' : 'badge-muted';
-        return `<tr>
-          <td class="title-cell">${escapeHtml(s.title)}</td>
-          <td><span class="badge ${stateClass}">${s.state}</span></td>
-          <td>${s.message_count}</td>
-          <td>${timeAgo(s.last_active_at)}</td>
-          <td class="actions-cell">
-            <button class="btn btn-sm" onclick="panels.sessions.switchTo('${s.id}')">Chat</button>
-            <button class="btn btn-sm btn-danger" onclick="panels.sessions.remove('${s.id}')">Delete</button>
-          </td>
-        </tr>`;
-      }).join('');
+
+        const titleTd = document.createElement('td');
+        titleTd.className = 'title-cell';
+        titleTd.textContent = String(s.title ?? '');
+
+        const stateTd = document.createElement('td');
+        const stateBadge = document.createElement('span');
+        stateBadge.className = `badge ${stateClass}`;
+        stateBadge.textContent = String(s.state ?? '');
+        stateTd.appendChild(stateBadge);
+
+        const countTd = document.createElement('td');
+        countTd.textContent = String(s.message_count ?? 0);
+
+        const timeTd = document.createElement('td');
+        timeTd.textContent = timeAgo(s.last_active_at);
+
+        const actionsTd = document.createElement('td');
+        actionsTd.className = 'actions-cell';
+
+        const chatBtn = document.createElement('button');
+        chatBtn.type = 'button';
+        chatBtn.className = 'btn btn-sm';
+        chatBtn.dataset.sessionId = String(s.id ?? '');
+        chatBtn.textContent = 'Chat';
+        chatBtn.addEventListener('click', () => this.switchTo(String(s.id ?? '')));
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn btn-sm btn-danger';
+        delBtn.dataset.sessionId = String(s.id ?? '');
+        delBtn.textContent = 'Delete';
+        delBtn.addEventListener('click', () => this.remove(String(s.id ?? '')));
+
+        actionsTd.append(chatBtn, delBtn);
+        tr.append(titleTd, stateTd, countTd, timeTd, actionsTd);
+        tbody.appendChild(tr);
+      }
     },
     async switchTo(id) {
       sessionId = id;
       switchPanel('chat');
-      const r = await api.get('/sessions/' + id);
+      const r = await api.get('/sessions/' + encodeURIComponent(id));
       if (!r.ok) return;
-      chatEl.innerHTML = '';
+      approvalCards.clear();
+      chatEl.textContent = '';
       chatEl.appendChild(welcomeEl);
       welcomeEl.style.display = 'none';
       for (const msg of r.data.history) {
@@ -1163,7 +1261,7 @@ const panels = {
       chatEl.scrollTop = chatEl.scrollHeight;
     },
     async remove(id) {
-      await api.del('/sessions/' + id);
+      await api.del('/sessions/' + encodeURIComponent(id));
       this.load();
     },
   },
@@ -1285,8 +1383,8 @@ const panels = {
         html += `<div class="stat-row"><span class="stat-label">Provider</span><span class="stat-value">${escapeHtml(h.agent.model_provider)}</span></div>`;
         html += `<div class="stat-row"><span class="stat-label">Model</span><span class="stat-value">${escapeHtml(h.agent.model_id)}</span></div>`;
         html += `<div class="stat-row"><span class="stat-label">State</span><span class="stat-value">${h.agent.is_streaming ? 'Streaming' : h.agent.error ? 'Error' : 'Idle'}</span></div>`;
-        html += `<div class="stat-row"><span class="stat-label">Iteration</span><span class="stat-value">${h.agent.current_iteration}</span></div>`;
-        html += `<div class="stat-row"><span class="stat-label">Tool Calls</span><span class="stat-value">${h.agent.total_tool_calls}</span></div>`;
+        html += `<div class="stat-row"><span class="stat-label">Iteration</span><span class="stat-value">${Number(h.agent.current_iteration) || 0}</span></div>`;
+        html += `<div class="stat-row"><span class="stat-label">Tool Calls</span><span class="stat-value">${Number(h.agent.total_tool_calls) || 0}</span></div>`;
       } else {
         html += '<p style="font-size:13px;color:var(--text-dim)">Not initialized</p>';
       }
@@ -1295,10 +1393,10 @@ const panels = {
       // Sessions card
       html += '<div class="card"><h3>Sessions</h3>';
       if (h.sessions) {
-        html += `<div class="stat-row"><span class="stat-label">Total</span><span class="stat-value">${h.sessions.total}</span></div>`;
-        html += `<div class="stat-row"><span class="stat-label">Active</span><span class="stat-value" style="color:var(--success)">${h.sessions.active}</span></div>`;
-        html += `<div class="stat-row"><span class="stat-label">Paused</span><span class="stat-value" style="color:var(--warning)">${h.sessions.paused}</span></div>`;
-        html += `<div class="stat-row"><span class="stat-label">Closed</span><span class="stat-value" style="color:var(--text-dim)">${h.sessions.closed}</span></div>`;
+        html += `<div class="stat-row"><span class="stat-label">Total</span><span class="stat-value">${Number(h.sessions.total) || 0}</span></div>`;
+        html += `<div class="stat-row"><span class="stat-label">Active</span><span class="stat-value" style="color:var(--success)">${Number(h.sessions.active) || 0}</span></div>`;
+        html += `<div class="stat-row"><span class="stat-label">Paused</span><span class="stat-value" style="color:var(--warning)">${Number(h.sessions.paused) || 0}</span></div>`;
+        html += `<div class="stat-row"><span class="stat-label">Closed</span><span class="stat-value" style="color:var(--text-dim)">${Number(h.sessions.closed) || 0}</span></div>`;
       }
       html += '</div>';
 
@@ -1307,7 +1405,7 @@ const panels = {
       const hrs = Math.floor(upSec / 3600);
       const mins = Math.floor((upSec % 3600) / 60);
       html += `<div class="card"><h3>System</h3>
-        <div class="stat-row"><span class="stat-label">Status</span><span class="stat-value" style="color:var(--success)">${h.status}</span></div>
+        <div class="stat-row"><span class="stat-label">Status</span><span class="stat-value" style="color:var(--success)">${escapeHtml(h.status)}</span></div>
         <div class="stat-row"><span class="stat-label">Uptime</span><span class="stat-value">${hrs}h ${mins}m</span></div>
         <div class="stat-row"><span class="stat-label">WebSocket</span><span class="stat-value">${ws && ws.readyState === WebSocket.OPEN ? 'Connected' : 'Disconnected'}</span></div>
       </div>`;
@@ -1326,8 +1424,8 @@ const panels = {
       if (h.security) {
         html += '<div class="card"><h3>Security</h3>';
         html += `<div class="stat-row"><span class="stat-label">Policy</span><span class="stat-value">${escapeHtml(h.security.policy_profile)}</span></div>`;
-        html += `<div class="stat-row"><span class="stat-label">Allowed Tools</span><span class="stat-value">${h.security.allowed_tools}</span></div>`;
-        html += `<div class="stat-row"><span class="stat-label">Pending</span><span class="stat-value">${h.security.pending_approvals || 0}</span></div>`;
+        html += `<div class="stat-row"><span class="stat-label">Allowed Tools</span><span class="stat-value">${Number(h.security.allowed_tools) || 0}</span></div>`;
+        html += `<div class="stat-row"><span class="stat-label">Pending</span><span class="stat-value">${Number(h.security.pending_approvals) || 0}</span></div>`;
         html += '</div>';
       }
 
@@ -1336,7 +1434,7 @@ const panels = {
         html += '<div class="card"><h3>Feature Flags</h3><div class="feature-grid">';
         const labels = { progressive_loading: 'Progressive Loading', parallel_execution: 'Parallel Execution', security_guard: 'Security Guard', self_improving: 'Self-Improving' };
         for (const [k, v] of Object.entries(h.features)) {
-          html += `<div class="feature-item"><span class="dot ${v ? 'on' : 'off'}"></span>${labels[k] || k}</div>`;
+          html += `<div class="feature-item"><span class="dot ${v ? 'on' : 'off'}"></span>${escapeHtml(labels[k] || k)}</div>`;
         }
         html += '</div></div>';
       }
@@ -1365,31 +1463,59 @@ const panels = {
       const detail = document.getElementById('skill-detail');
       detail.style.display = 'none';
       this._selected = null;
+      el.textContent = '';
       if (!this._skills.length) {
-        el.innerHTML = '<p style="font-size:13px;color:var(--text-dim);text-align:center;padding:24px">No skills discovered</p>';
+        const p = document.createElement('p');
+        p.style.fontSize = '13px';
+        p.style.color = 'var(--text-dim)';
+        p.style.textAlign = 'center';
+        p.style.padding = '24px';
+        p.textContent = 'No skills discovered';
+        el.appendChild(p);
         return;
       }
-      el.innerHTML = this._skills.map(s => `
-        <div class="skill-card" onclick="panels.skills.showDetail('${escapeHtml(s.name)}')">
-          <div class="skill-name">${escapeHtml(s.name)}</div>
-          <div class="skill-desc">${escapeHtml(s.description || 'No description')}</div>
-        </div>
-      `).join('');
+      for (const s of this._skills) {
+        const card = document.createElement('div');
+        card.className = 'skill-card';
+        card.dataset.skillName = String(s.name ?? '');
+        card.addEventListener('click', () => this.showDetail(String(s.name ?? '')));
+
+        const nameEl = document.createElement('div');
+        nameEl.className = 'skill-name';
+        nameEl.textContent = String(s.name ?? '');
+
+        const descEl = document.createElement('div');
+        descEl.className = 'skill-desc';
+        descEl.textContent = String(s.description || 'No description');
+
+        card.append(nameEl, descEl);
+        el.appendChild(card);
+      }
     },
     async showDetail(name) {
       this._selected = name;
       const r = await api.get('/skills/' + encodeURIComponent(name));
       if (!r.ok) return;
       const detail = document.getElementById('skill-detail');
-      let html = '<div class="skill-detail">';
-      html += `<h3>${escapeHtml(name)}</h3>`;
+      detail.textContent = '';
+      const wrap = document.createElement('div');
+      wrap.className = 'skill-detail';
+      const title = document.createElement('h3');
+      title.textContent = String(name ?? '');
+      wrap.appendChild(title);
       if (r.data.patches) {
-        html += `<h3 style="color:var(--warning);margin-top:12px">Evolution Patches</h3>`;
-        html += `<pre>${escapeHtml(r.data.patches)}</pre>`;
+        const ph = document.createElement('h3');
+        ph.style.color = 'var(--warning)';
+        ph.style.marginTop = '12px';
+        ph.textContent = 'Evolution Patches';
+        const ppre = document.createElement('pre');
+        ppre.textContent = String(r.data.patches);
+        wrap.append(ph, ppre);
       }
-      html += `<pre>${escapeHtml(r.data.content)}</pre>`;
-      html += '</div>';
-      detail.innerHTML = html;
+      const cpre = document.createElement('pre');
+      cpre.textContent = String(r.data.content ?? '');
+      wrap.appendChild(cpre);
+      detail.appendChild(wrap);
       detail.style.display = 'block';
     },
   },
@@ -1428,26 +1554,67 @@ const panels = {
       else { badge.style.display = 'none'; }
 
       const el = document.getElementById('approvals-content');
+      el.textContent = '';
       if (!pending.length) {
-        el.innerHTML = '<p style="text-align:center;color:var(--text-dim);padding:48px">No pending approvals</p>';
+        const p = document.createElement('p');
+        p.style.textAlign = 'center';
+        p.style.color = 'var(--text-dim)';
+        p.style.padding = '48px';
+        p.textContent = 'No pending approvals';
+        el.appendChild(p);
         return;
       }
-      el.innerHTML = pending.map(a => {
+      for (const a of pending) {
         const riskCls = a.risk_level === 'high' ? 'badge-danger' : a.risk_level === 'medium' ? 'badge-warning' : 'badge-success';
-        return `<div class="card" style="margin-bottom:12px">
-          <div style="display:flex;justify-content:space-between;align-items:start;margin-bottom:8px">
-            <div>
-              <div style="font-size:14px;font-weight:600">${escapeHtml(a.action)}</div>
-              <div style="font-size:13px;color:var(--text-secondary);margin-top:4px">${escapeHtml(a.description)}</div>
-            </div>
-            <span class="badge ${riskCls}">${escapeHtml(a.risk_level)}</span>
-          </div>
-          <div style="display:flex;gap:8px">
-            <button class="btn btn-sm btn-accent" onclick="panels.approvals.approve('${a.id}')">Approve</button>
-            <button class="btn btn-sm btn-danger" onclick="panels.approvals.deny('${a.id}')">Deny</button>
-          </div>
-        </div>`;
-      }).join('');
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.style.marginBottom = '12px';
+
+        const top = document.createElement('div');
+        top.style.display = 'flex';
+        top.style.justifyContent = 'space-between';
+        top.style.alignItems = 'start';
+        top.style.marginBottom = '8px';
+
+        const info = document.createElement('div');
+        const actionEl = document.createElement('div');
+        actionEl.style.fontSize = '14px';
+        actionEl.style.fontWeight = '600';
+        actionEl.textContent = String(a.action ?? '');
+        const descEl = document.createElement('div');
+        descEl.style.fontSize = '13px';
+        descEl.style.color = 'var(--text-secondary)';
+        descEl.style.marginTop = '4px';
+        descEl.textContent = String(a.description ?? '');
+        info.append(actionEl, descEl);
+
+        const badgeEl = document.createElement('span');
+        badgeEl.className = `badge ${riskCls}`;
+        badgeEl.textContent = String(a.risk_level ?? '');
+        top.append(info, badgeEl);
+
+        const actions = document.createElement('div');
+        actions.style.display = 'flex';
+        actions.style.gap = '8px';
+
+        const approveBtn = document.createElement('button');
+        approveBtn.type = 'button';
+        approveBtn.className = 'btn btn-sm btn-accent';
+        approveBtn.dataset.approvalId = String(a.id ?? '');
+        approveBtn.textContent = 'Approve';
+        approveBtn.addEventListener('click', () => this.approve(String(a.id ?? '')));
+
+        const denyBtn = document.createElement('button');
+        denyBtn.type = 'button';
+        denyBtn.className = 'btn btn-sm btn-danger';
+        denyBtn.dataset.approvalId = String(a.id ?? '');
+        denyBtn.textContent = 'Deny';
+        denyBtn.addEventListener('click', () => this.deny(String(a.id ?? '')));
+
+        actions.append(approveBtn, denyBtn);
+        card.append(top, actions);
+        el.appendChild(card);
+      }
     },
     async approve(id) {
       await api.post('/approvals/' + encodeURIComponent(id) + '/approve');
@@ -1459,6 +1626,29 @@ const panels = {
     },
   },
 };
+
+// ── Static Event Bindings ───────────
+document.querySelectorAll('.nav-item[data-panel]').forEach(item => {
+  item.addEventListener('click', () => switchPanel(item.dataset.panel));
+});
+sendBtn.addEventListener('click', send);
+document.getElementById('btn-sessions-refresh')?.addEventListener('click', () => panels.sessions.load());
+document.querySelectorAll('.session-filters .btn[data-filter]').forEach(btn => {
+  btn.addEventListener('click', () => panels.sessions.setFilter(btn.dataset.filter, btn));
+});
+document.getElementById('btn-skills-refresh')?.addEventListener('click', () => panels.skills.refresh());
+document.getElementById('btn-tools-refresh')?.addEventListener('click', () => panels.tools.load());
+document.getElementById('btn-settings-reload')?.addEventListener('click', () => panels.settings.reloadConfig());
+document.getElementById('btn-settings-save')?.addEventListener('click', () => panels.settings.save());
+document.getElementById('btn-dashboard-refresh')?.addEventListener('click', () => panels.dashboard.load());
+document.getElementById('btn-approvals-refresh')?.addEventListener('click', () => panels.approvals.load());
+document.getElementById('cfg-temperature')?.addEventListener('input', (e) => {
+  const target = document.getElementById('cfg-temp-val');
+  if (target) target.textContent = e.target.value;
+});
+document.querySelectorAll('.toggle').forEach(toggle => {
+  toggle.addEventListener('click', () => toggle.classList.toggle('active'));
+});
 
 // ── Init ────────────────────────────
 connect();
