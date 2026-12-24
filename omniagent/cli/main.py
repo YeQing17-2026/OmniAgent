@@ -28,11 +28,13 @@ def main(ctx: click.Context, config: Path) -> None:
     ctx.ensure_object(dict)
 
     # Load config
+    ctx.obj["config_path"] = str(config) if config else None
+    ctx.obj["config_load_error"] = None
     try:
         ctx.obj["config"] = load_config(config)
-        ctx.obj["config_path"] = str(config) if config else None
     except Exception as e:
         click.echo(f"Error loading config: {e}", err=True)
+        ctx.obj["config_load_error"] = str(e)
         ctx.obj["config"] = get_default_config()
 
 
@@ -63,6 +65,14 @@ def serve(ctx: click.Context, host: str, port: int, verbose: bool) -> None:
 
     # Setup logging
     setup_logging(verbose)
+
+    # Abort if an explicitly provided --config file failed to load
+    if ctx.obj.get("config_path") and ctx.obj.get("config_load_error"):
+        click.echo(
+            f"Aborting gateway startup: failed to load --config {ctx.obj['config_path']}",
+            err=True,
+        )
+        ctx.exit(1)
 
     # Get config
     config = ctx.obj["config"]

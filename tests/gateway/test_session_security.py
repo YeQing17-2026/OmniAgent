@@ -237,3 +237,45 @@ def test_gateway_endpoints_reject_traversal_and_malformed_requests(tmp_path, mon
         assert json.loads(outside.read_text(encoding="utf-8")) == {"intact": True}
 
     asyncio.run(run())
+
+
+def test_router_sanitizes_internal_errors_and_rejects_non_string_message_content(tmp_path, monkeypatch):
+    """SESSION-05 & SESSION-06: internal agent exceptions are sanitized and non-string content is rejected."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    async def run():
+        server = GatewayServer(OmniAgentConfig(gateway=GatewayConfig(require_auth=False)))
+
+        async def exploding_handler(_incoming):
+            raise RuntimeError("secret-internal-dsn-password")
+
+        server.router.set_agent_handler(exploding_handler)
+
+        async with TestClient(TestServer(server.app)) as client:
+            # Non-string content rejected with 400 and never breaks GET /api/sessions
+            r_null = await client.post("/message", json={"content": None})
+            assert r_null.status == 400
+            r_int = await client.post("/message", json={"content": 12345})
+            assert r_int.status == 400
+            assert (await client.get("/api/sessions")).status == 200
+
+            # Internal agent exception is sanitized in HTTP and WS responses
+            r_err = await client.post("/message", json={"content": "trigger"})
+            assert r_err.status == 200
+            body = await r_err.json()
+            assert "secret-internal-dsn-password" not in body["content"]
+            assert "internal error" in body["content"].lower()
+
+            async with client.ws_connect("/ws") as ws:
+                await ws.send_json({"content": None})
+                ws_bad = await ws.receive_json()
+                assert "content must be a string" in ws_bad["error"]
+
+                await ws.send_json({"content": "trigger"})
+                ws_err = await ws.receive_json()
+                assert "secret-internal-dsn-password" not in ws_err["content"]
+                assert "internal error" in ws_err["content"].lower()
+
+            assert (await client.get("/api/sessions")).status == 200
+
+    asyncio.run(run())

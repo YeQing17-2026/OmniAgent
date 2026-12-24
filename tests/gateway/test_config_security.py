@@ -166,6 +166,31 @@ def test_patch_config_blocks_provider_switch_that_reroutes_fallback_credentials(
     assert resp_ok.status == 200
     assert ctx.config.agent.model_provider == "openai"
 
+    # Non-string model_provider returns 400 (not 500 TypeError)
+    resp_non_str = asyncio.run(update_config(_FakeRequest(ctx, {"agent": {"model_provider": ["openai"]}})))
+    assert resp_non_str.status == 400
+
+
+def test_patch_config_rejects_fields_overridden_by_include_files(tmp_path):
+    """CONFIG-08: PATCH must return 409 when an included config file overrides the patched key."""
+    override_path = tmp_path / "override.yaml"
+    override_path.write_text(yaml.safe_dump({"agent": {"max_tokens": 1000}}), encoding="utf-8")
+
+    main_path = tmp_path / "main.yaml"
+    original_main = yaml.safe_dump(
+        {"includes": ["override.yaml"], "agent": {"max_tokens": 4096}}
+    )
+    main_path.write_text(original_main, encoding="utf-8")
+
+    loaded = load_config(main_path)
+    assert loaded.agent.max_tokens == 1000
+    ctx = APIContext(config=loaded, config_path=main_path)
+
+    resp = asyncio.run(update_config(_FakeRequest(ctx, {"agent": {"max_tokens": 2000}})))
+    assert resp.status == 409
+    assert "agent.max_tokens" in json.loads(resp.text)["error"]
+    assert main_path.read_text(encoding="utf-8") == original_main
+
 
 @pytest.mark.parametrize(
     "parent_replacement",

@@ -163,10 +163,10 @@ class MessageRouter:
                 session_id=message.session_id,
                 error=str(e),
             )
-            # Return error message
+            # Return sanitized error message without exposing internal exception details
             return OutgoingMessage(
                 session_id=message.session_id or "unknown",
-                content=f"Error: {str(e)}",
+                content="Error: An internal error occurred while processing your message.",
                 metadata={"error": True},
             )
 

@@ -384,3 +384,45 @@ def test_end_to_end_eventbus_approval_and_rest_broadcast(tmp_path, monkeypatch):
                 assert missing_resp.status == 404
 
     asyncio.run(run())
+
+
+def test_approval_manager_rolls_back_and_remains_retryable_on_save_failure(tmp_path, monkeypatch):
+    """APPROVAL-01: persistence failure during approve/deny rolls back status so decision can be retried."""
+    am = ApprovalManager(storage_dir=tmp_path / "approvals")
+    req_a = am.request_approval("bash", "op a", "high")
+    req_d = am.request_approval("bash", "op d", "high")
+
+    real_save = am._save_approval
+
+    def _fail_save(_req):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(am, "_save_approval", _fail_save)
+
+    try:
+        am.approve(req_a.id)
+        assert False, "expected OSError"
+    except OSError:
+        pass
+    assert req_a.status == ApprovalStatus.PENDING
+    assert req_a.decided_at is None
+    assert not am._events[req_a.id].is_set()
+
+    try:
+        am.deny(req_d.id)
+        assert False, "expected OSError"
+    except OSError:
+        pass
+    assert req_d.status == ApprovalStatus.PENDING
+    assert req_d.decided_at is None
+    assert not am._events[req_d.id].is_set()
+
+    # Once persistence recovers, both decisions succeed on retry
+    monkeypatch.setattr(am, "_save_approval", real_save)
+    assert am.approve(req_a.id) is True
+    assert req_a.status == ApprovalStatus.APPROVED
+    assert am._events[req_a.id].is_set()
+
+    assert am.deny(req_d.id) is True
+    assert req_d.status == ApprovalStatus.DENIED
+    assert am._events[req_d.id].is_set()

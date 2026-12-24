@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import ipaddress
 import json
+import os
 import re
 import secrets
 import time
@@ -28,6 +29,7 @@ _SESSION_COOKIE_TTL_SECONDS = 86400.0
 _BOOTSTRAP_CODE_TTL_SECONDS = 300.0
 _WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", ""})
 _VALID_HOST_RE = re.compile(r"\A[A-Za-z0-9._:-]{1,255}\Z")
+_UNRESOLVED_ENV_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}")
 _JSON_REQUIRED_ENDPOINTS = frozenset(
     {
         ("POST", "/message"),
@@ -135,38 +137,17 @@ class GatewayServer:
         self.port = config.gateway.port
         self._start_time = time.time()
 
-        # Authentication and Origin/Host policy
-        self.require_auth: bool = bool(getattr(config.gateway, "require_auth", True))
-        configured_token = getattr(config.gateway, "auth_token", None)
-        if self.require_auth:
-            self.auth_token: Optional[str] = (
-                configured_token if configured_token else secrets.token_urlsafe(32)
-            )
-            self._token_auto_generated: bool = not bool(configured_token)
-        else:
-            self.auth_token = configured_token
-            self._token_auto_generated = False
-
-        raw_allowed_origins = getattr(config.gateway, "allowed_origins", None) or []
-        self.allowed_origins: Set[str] = {
-            origin.rstrip("/") for origin in raw_allowed_origins if isinstance(origin, str) and origin.strip()
-        }
-
-        raw_trusted_hosts = getattr(config.gateway, "trusted_hosts", None) or []
-        self.trusted_hosts: Set[str] = {
-            _normalize_host(h) for h in raw_trusted_hosts if isinstance(h, str) and h.strip()
-        }
-        for origin in self.allowed_origins:
-            try:
-                parsed_origin = urlparse(origin)
-                if parsed_origin.hostname:
-                    self.trusted_hosts.add(_normalize_host(parsed_origin.hostname))
-            except ValueError:
-                continue
-
         # Separate revocable browser sessions & single-use bootstrap login codes
         self._browser_sessions: Dict[str, float] = {}
         self._bootstrap_codes: Dict[str, float] = {}
+
+        # Authentication and Origin/Host policy
+        self.require_auth: bool = True
+        self.auth_token: Optional[str] = None
+        self._token_auto_generated: bool = False
+        self.allowed_origins: Set[str] = set()
+        self.trusted_hosts: Set[str] = set()
+        self._apply_auth_policy(config, preserve_auto_token=False)
 
         # Session management
         sessions_dir = Path.home() / ".omniagent" / "sessions"
@@ -203,6 +184,7 @@ class GatewayServer:
             config=self.config,
             config_path=self.config_path,
             on_approval_resolved=self._broadcast_approval_resolved,
+            on_config_reloaded=self._reload_auth_policy,
         )
         self.app["api_ctx"] = self.ctx
         self.app.router.add_routes(create_api_router(self.ctx))
@@ -216,6 +198,118 @@ class GatewayServer:
         # Setup approval event forwarding if agent is available
         if agent is not None:
             self._setup_approval_events(agent)
+
+    def _apply_auth_policy(self, config: OmniAgentConfig, preserve_auto_token: bool) -> Tuple[bool, Optional[str]]:
+        """Validate and apply gateway auth/Origin/Host policy atomically.
+
+        Returns (prev_require_auth, prev_auth_token) for session revocation checks.
+        """
+        new_require_auth = bool(getattr(config.gateway, "require_auth", True))
+        raw_cfg_token = getattr(config.gateway, "auth_token", None)
+        if isinstance(raw_cfg_token, str) and _UNRESOLVED_ENV_RE.search(raw_cfg_token):
+            raise ValueError(
+                "Invalid gateway.auth_token: contains an unresolved environment variable placeholder"
+            )
+
+        env_token = os.getenv("OMNIAGENT_GATEWAY_TOKEN")
+        if isinstance(env_token, str) and _UNRESOLVED_ENV_RE.search(env_token):
+            raise ValueError(
+                "Invalid OMNIAGENT_GATEWAY_TOKEN: contains an unresolved environment variable placeholder"
+            )
+
+        configured_token = raw_cfg_token or env_token or None
+        if new_require_auth:
+            if configured_token:
+                new_token: Optional[str] = configured_token
+                new_auto = False
+            elif preserve_auto_token and self._token_auto_generated and self.auth_token:
+                new_token = self.auth_token
+                new_auto = True
+            else:
+                new_token = secrets.token_urlsafe(32)
+                new_auto = True
+        else:
+            new_token = configured_token
+            new_auto = False
+
+        raw_allowed_origins = getattr(config.gateway, "allowed_origins", None) or []
+        new_allowed_origins: Set[str] = {
+            origin.rstrip("/") for origin in raw_allowed_origins if isinstance(origin, str) and origin.strip()
+        }
+
+        raw_trusted_hosts = getattr(config.gateway, "trusted_hosts", None) or []
+        new_trusted_hosts: Set[str] = {
+            _normalize_host(h) for h in raw_trusted_hosts if isinstance(h, str) and h.strip()
+        }
+        for origin in new_allowed_origins:
+            try:
+                parsed_origin = urlparse(origin)
+                if parsed_origin.hostname:
+                    new_trusted_hosts.add(_normalize_host(parsed_origin.hostname))
+            except ValueError:
+                continue
+
+        prev_require_auth = self.require_auth
+        prev_auth_token = self.auth_token
+
+        self.require_auth = new_require_auth
+        self.auth_token = new_token
+        self._token_auto_generated = new_auto
+        self.allowed_origins = new_allowed_origins
+        self.trusted_hosts = new_trusted_hosts
+        return prev_require_auth, prev_auth_token
+
+    async def _reload_auth_policy(self, new_config: OmniAgentConfig) -> None:
+        """Atomically refresh gateway auth/Origin/Host policy on config reload."""
+        prev_require_auth, prev_auth_token = self._apply_auth_policy(
+            new_config,
+            preserve_auto_token=True,
+        )
+        self.config = new_config
+
+        token_changed = prev_auth_token != self.auth_token
+        auth_tightened = (not prev_require_auth) and self.require_auth
+        if token_changed or auth_tightened:
+            active_sessions = list(self._browser_sessions.keys())
+            self._browser_sessions.clear()
+            self._bootstrap_codes.clear()
+            for sess in active_sessions:
+                await self._close_session_websockets(sess, reason=b"Auth policy reloaded")
+            if auth_tightened:
+                for conn_id, ws in list(self.connections.items()):
+                    if self.connection_sessions.get(conn_id) is None:
+                        self.connections.pop(conn_id, None)
+                        self.connection_sessions.pop(conn_id, None)
+                        if not ws.closed:
+                            try:
+                                await ws.close(code=4401, message=b"Authentication enabled")
+                            except Exception:
+                                pass
+
+    @staticmethod
+    def _extract_message_fields(payload: dict) -> Tuple[Optional[str], str, str, str, dict]:
+        """Validate and extract message payload fields for WS and HTTP handlers."""
+        session_id = payload.get("session_id")
+        if session_id is not None and not isinstance(session_id, str):
+            raise ValueError("session_id must be a string or null")
+
+        user_id = payload.get("user_id", "anonymous")
+        if not isinstance(user_id, str):
+            raise ValueError("user_id must be a string")
+
+        channel_id = payload.get("channel_id", "web")
+        if not isinstance(channel_id, str):
+            raise ValueError("channel_id must be a string")
+
+        content = payload.get("content", "")
+        if not isinstance(content, str):
+            raise ValueError("content must be a string")
+
+        metadata = payload.get("metadata", {})
+        if not isinstance(metadata, dict):
+            raise ValueError("metadata must be a JSON object")
+
+        return session_id, user_id, channel_id, content, metadata
 
     @staticmethod
     def _constant_time_equals(candidate: Optional[str], expected: Optional[str]) -> bool:
@@ -594,12 +688,12 @@ class GatewayServer:
                 await self._handle_approval_response(payload, connection_id)
                 return
 
-            # Extract fields
-            session_id = payload.get("session_id")
-            user_id = payload.get("user_id", "anonymous")
-            channel_id = payload.get("channel_id", "web")
-            content = payload.get("content", "")
-            metadata = payload.get("metadata", {})
+            # Extract and validate fields
+            try:
+                session_id, user_id, channel_id, content, metadata = self._extract_message_fields(payload)
+            except ValueError as e:
+                await ws.send_json({"error": str(e)})
+                return
 
             # Create incoming message
             incoming = IncomingMessage(
@@ -743,12 +837,11 @@ class GatewayServer:
             if not isinstance(payload, dict):
                 return web.json_response({"error": "Body must be a JSON object"}, status=400)
 
-            # Extract fields
-            session_id = payload.get("session_id")
-            user_id = payload.get("user_id", "anonymous")
-            channel_id = payload.get("channel_id", "web")
-            content = payload.get("content", "")
-            metadata = payload.get("metadata", {})
+            # Extract and validate fields
+            try:
+                session_id, user_id, channel_id, content, metadata = self._extract_message_fields(payload)
+            except ValueError as e:
+                return web.json_response({"error": str(e)}, status=400)
 
             # Create incoming message
             incoming = IncomingMessage(
@@ -795,14 +888,19 @@ class GatewayServer:
             logger.error("http_message_error", error=str(e))
             return web.json_response({"error": "Internal server error"}, status=500)
 
-    async def _broadcast_approval_resolved(self, request_id: str, decision: str) -> None:
-        """Broadcast an approval resolution event to all connected WebSocket clients."""
-        payload = {
-            "type": "approval_resolved",
-            "request_id": request_id,
-            "decision": decision,
-        }
-        for ws in list(self.connections.values()):
+    async def _broadcast_to_authorized_websockets(self, payload: dict) -> None:
+        """Broadcast *payload* only to live, still-authorized WebSocket clients."""
+        for conn_id, ws in list(self.connections.items()):
+            bound_session = self.connection_sessions.get(conn_id)
+            if bound_session is not None and not self._is_valid_browser_session(bound_session):
+                self.connections.pop(conn_id, None)
+                self.connection_sessions.pop(conn_id, None)
+                if not ws.closed:
+                    try:
+                        await ws.close(code=4401, message=b"Session expired")
+                    except Exception:
+                        pass
+                continue
             if ws.closed:
                 continue
             try:
@@ -810,28 +908,33 @@ class GatewayServer:
             except Exception:
                 pass
 
+    async def _broadcast_approval_resolved(self, request_id: str, decision: str) -> None:
+        """Broadcast an approval resolution event to authorized WebSocket clients."""
+        await self._broadcast_to_authorized_websockets(
+            {
+                "type": "approval_resolved",
+                "request_id": request_id,
+                "decision": decision,
+            }
+        )
+
     def _setup_approval_events(self, agent: "ReflexionAgent") -> None:
-        """Subscribe to approval events and push to WebSocket clients."""
+        """Subscribe to approval events and push to authorized WebSocket clients."""
 
         from omniagent.agents.events import AgentEvent, EventType
 
         async def on_approval_requested(event: AgentEvent) -> None:
-            """Push approval request to all connected WebSocket clients."""
-            payload = {
-                "type": "approval_required",
-                "request_id": event.data["request_id"],
-                "tool": event.data["tool"],
-                "params": event.data.get("params", {}),
-                "description": event.data.get("description", ""),
-                "risk_level": event.data.get("risk_level", "medium"),
-            }
-            for ws in list(self.connections.values()):
-                if ws.closed:
-                    continue
-                try:
-                    await ws.send_json(payload)
-                except Exception:
-                    pass
+            """Push approval request to all authorized WebSocket clients."""
+            await self._broadcast_to_authorized_websockets(
+                {
+                    "type": "approval_required",
+                    "request_id": event.data["request_id"],
+                    "tool": event.data["tool"],
+                    "params": event.data.get("params", {}),
+                    "description": event.data.get("description", ""),
+                    "risk_level": event.data.get("risk_level", "medium"),
+                }
+            )
 
         agent.event_bus.subscribe(
             EventType.APPROVAL_REQUESTED, on_approval_requested

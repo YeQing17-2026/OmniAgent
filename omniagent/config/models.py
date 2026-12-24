@@ -215,8 +215,8 @@ class GatewayConfig(BaseModel):
         description="Require token authentication for Gateway HTTP and WebSocket endpoints"
     )
     auth_token: Optional[str] = Field(
-        default_factory=lambda: os.getenv("OMNIAGENT_GATEWAY_TOKEN"),
-        description="Bearer token for Gateway authentication (auto-generated at startup if omitted)"
+        default=None,
+        description="Bearer token for Gateway authentication (falls back to OMNIAGENT_GATEWAY_TOKEN env var or auto-generated at startup)"
     )
     allowed_origins: List[str] = Field(
         default_factory=list,

@@ -167,9 +167,16 @@ class ApprovalManager:
         if not request or request.status != ApprovalStatus.PENDING:
             return False
 
+        prev_status = request.status
+        prev_decided_at = request.decided_at
         request.status = ApprovalStatus.APPROVED
         request.decided_at = datetime.now()
-        self._save_approval(request)
+        try:
+            self._save_approval(request)
+        except Exception:
+            request.status = prev_status
+            request.decided_at = prev_decided_at
+            raise
 
         # Wake up any coroutine waiting on this request
         event = self._events.get(request_id)
@@ -193,9 +200,16 @@ class ApprovalManager:
         if not request or request.status != ApprovalStatus.PENDING:
             return False
 
+        prev_status = request.status
+        prev_decided_at = request.decided_at
         request.status = ApprovalStatus.DENIED
         request.decided_at = datetime.now()
-        self._save_approval(request)
+        try:
+            self._save_approval(request)
+        except Exception:
+            request.status = prev_status
+            request.decided_at = prev_decided_at
+            raise
 
         # Wake up any coroutine waiting on this request
         event = self._events.get(request_id)

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 import yaml
 from aiohttp import web
 
-from omniagent.config.loader import DEFAULT_CONFIG_PATH, deep_merge, load_config
+from omniagent.config.loader import DEFAULT_CONFIG_PATH, _load_raw_config, deep_merge, load_config
 from omniagent.gateway.session import InvalidSessionIdError, validate_session_id
 from omniagent.infra import get_logger
 from omniagent.config.models import OmniAgentConfig
@@ -212,6 +212,25 @@ def _collect_sensitive_values(data: object, parts: Tuple[str, ...] = ()) -> Dict
     return collected
 
 
+class _IncludeOverrideConflictError(ValueError):
+    """Raised when PATCH /api/config targets a field overridden by an included config file."""
+
+
+def _find_overridden_leaf_paths(updates: dict, overrides: dict, parts: Tuple[str, ...] = ()) -> List[str]:
+    """Return dotted paths in *updates* whose values would be overwritten by *overrides*."""
+    conflicts: List[str] = []
+    for key, val in updates.items():
+        if key not in overrides:
+            continue
+        cur = parts + (str(key),)
+        override_val = overrides[key]
+        if isinstance(val, dict) and isinstance(override_val, dict):
+            conflicts.extend(_find_overridden_leaf_paths(val, override_val, parts=cur))
+        elif override_val != val:
+            conflicts.append(_format_parts(cur))
+    return conflicts
+
+
 def _persist_config_patch(config_path: Path, updates: dict) -> None:
     """Atomically persist validated config updates without materializing env-derived secrets."""
     config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -226,6 +245,25 @@ def _persist_config_patch(config_path: Path, updates: dict) -> None:
             raw_disk = {}
         if not isinstance(raw_disk, dict):
             raise ValueError("Existing config file does not contain a mapping")
+
+        # Reject patches to fields overridden by higher-priority `includes` files
+        includes = raw_disk.get("includes")
+        if isinstance(includes, list) and includes:
+            merged_includes: Dict[str, Any] = {}
+            for include_path_str in includes:
+                if not isinstance(include_path_str, str) or not include_path_str:
+                    continue
+                include_path = Path(include_path_str)
+                if not include_path.is_absolute():
+                    include_path = (config_path.parent / include_path_str).resolve()
+                if include_path.exists():
+                    merged_includes = deep_merge(merged_includes, _load_raw_config(include_path))
+            overridden = _find_overridden_leaf_paths(updates, merged_includes)
+            if overridden:
+                raise _IncludeOverrideConflictError(
+                    f"Cannot update fields overridden by included config files: {', '.join(overridden)}"
+                )
+
         to_write = deep_merge(raw_disk, updates)
     else:
         to_write = dict(updates)
@@ -263,6 +301,7 @@ class APIContext:
     channel_manager: Optional["ChannelManager"] = None
     config_path: Optional[Path] = None
     on_approval_resolved: Optional[Callable[[str, str], Awaitable[None]]] = None
+    on_config_reloaded: Optional[Callable[[OmniAgentConfig], Awaitable[None]]] = None
     start_time: float = field(default_factory=time.time)
 
 
@@ -333,6 +372,8 @@ async def update_config(request: web.Request) -> web.Response:
     agent_updates = updates.get("agent")
     if isinstance(agent_updates, dict) and "model_provider" in agent_updates:
         new_provider = agent_updates["model_provider"]
+        if not isinstance(new_provider, str):
+            return web.json_response({"error": "Invalid configuration"}, status=400)
         cur_provider = current.get("agent", {}).get("model_provider")
         if new_provider != cur_provider:
             has_fallback_key = bool(
@@ -371,6 +412,8 @@ async def update_config(request: web.Request) -> web.Response:
     target_path = ctx.config_path or DEFAULT_CONFIG_PATH
     try:
         _persist_config_patch(target_path, updates)
+    except _IncludeOverrideConflictError as e:
+        return web.json_response({"error": str(e)}, status=409)
     except Exception as e:
         logger.error("config_save_error", error=str(e))
         return web.json_response({"error": "Failed to save configuration"}, status=500)
@@ -386,7 +429,7 @@ async def update_config(request: web.Request) -> web.Response:
 
 
 async def reload_config_handler(request: web.Request) -> web.Response:
-    """POST /api/config/reload -- reload config from disk."""
+    """POST /api/config/reload -- reload config from disk and refresh live gateway policy."""
     ctx: APIContext = request.app["api_ctx"]
     if ctx.config is None:
         return web.json_response({"error": "Config not loaded"}, status=503)
@@ -397,6 +440,16 @@ async def reload_config_handler(request: web.Request) -> web.Response:
     except Exception as e:
         logger.error("config_reload_error", error=str(e))
         return web.json_response({"error": "Failed to reload configuration"}, status=500)
+
+    if ctx.on_config_reloaded is not None:
+        try:
+            await ctx.on_config_reloaded(reloaded)
+        except ValueError as e:
+            logger.warning("config_reload_policy_error", error=str(e))
+            return web.json_response({"error": "Invalid gateway security configuration"}, status=400)
+        except Exception as e:
+            logger.error("config_reload_hook_error", error=str(e))
+            return web.json_response({"error": "Failed to reload configuration"}, status=500)
 
     ctx.config = reloaded
     if ctx.agent is not None:
@@ -438,8 +491,8 @@ async def list_sessions(request: web.Request) -> web.Response:
         title = "Untitled"
         if s.history:
             first_user = next((m for m in s.history if m.role == "user"), None)
-            if first_user:
-                title = first_user.content[:50].replace("\n", " ")
+            if first_user and first_user.content is not None:
+                title = str(first_user.content)[:50].replace("\n", " ")
 
         result.append(
             {
@@ -787,7 +840,12 @@ async def approve_request(request: web.Request) -> web.Response:
     req_id = request.match_info["request_id"]
     if req_id not in ctx.agent.approval_manager.requests:
         return web.json_response({"error": "Approval request not found"}, status=404)
-    if not ctx.agent.approval_manager.approve(req_id):
+    try:
+        approved = ctx.agent.approval_manager.approve(req_id)
+    except OSError as e:
+        logger.error("approval_persist_error", request_id=req_id, error=str(e))
+        return web.json_response({"error": "Failed to persist approval decision"}, status=500)
+    if not approved:
         return web.json_response({"error": "Approval request already resolved"}, status=409)
     if ctx.on_approval_resolved is not None:
         await ctx.on_approval_resolved(req_id, "approve")
@@ -803,7 +861,12 @@ async def deny_request(request: web.Request) -> web.Response:
     req_id = request.match_info["request_id"]
     if req_id not in ctx.agent.approval_manager.requests:
         return web.json_response({"error": "Approval request not found"}, status=404)
-    if not ctx.agent.approval_manager.deny(req_id):
+    try:
+        denied = ctx.agent.approval_manager.deny(req_id)
+    except OSError as e:
+        logger.error("approval_persist_error", request_id=req_id, error=str(e))
+        return web.json_response({"error": "Failed to persist approval decision"}, status=500)
+    if not denied:
         return web.json_response({"error": "Approval request already resolved"}, status=409)
     if ctx.on_approval_resolved is not None:
         await ctx.on_approval_resolved(req_id, "deny")

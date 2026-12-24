@@ -6,15 +6,21 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from types import SimpleNamespace
+
 import aiohttp
 import pytest
 import yaml
 from aiohttp.test_utils import TestClient, TestServer
+from click.testing import CliRunner
 
+from omniagent.agents.events import AgentEvent, EventBus, EventType
+from omniagent.cli.main import main as cli_main
 from omniagent.config.loader import load_config
 from omniagent.config.models import GatewayConfig, OmniAgentConfig
 from omniagent.gateway.router import OutgoingMessage
 from omniagent.gateway.server import GatewayServer, format_gateway_access_host
+from omniagent.security.approval import ApprovalManager
 
 WEB_UI_PATH = Path(__file__).resolve().parents[2] / "omniagent" / "gateway" / "web_ui.html"
 
@@ -314,15 +320,14 @@ def test_patch_config_preserves_env_token_across_custom_config_path(tmp_path, mo
         server = _make_server(tmp_path, monkeypatch, config_path=cfg_path, require_auth=True)
         assert server.auth_token == "env-gateway-secret-999"
 
+        # Config API omits/masks token and PATCH does not materialize env token or null
         async with TestClient(TestServer(server.app)) as client:
             headers = {"Authorization": "Bearer env-gateway-secret-999"}
 
-            # Config API masks gateway.auth_token with constant mask
             get_resp = await client.get("/api/config", headers=headers)
             assert get_resp.status == 200
-            assert (await get_resp.json())["gateway"]["auth_token"] == "****"
+            assert (await get_resp.json())["gateway"]["auth_token"] is None
 
-            # PATCH updates non-sensitive setting without materializing env token or null
             resp = await client.patch("/api/config", headers=headers, json={"agent": {"max_tokens": 2048}})
             assert resp.status == 200
 
@@ -332,8 +337,11 @@ def test_patch_config_preserves_env_token_across_custom_config_path(tmp_path, mo
         assert "auth_token" not in parsed_disk.get("gateway", {})
 
         reloaded = load_config(cfg_path)
-        assert reloaded.gateway.auth_token == "env-gateway-secret-999"
+        assert reloaded.gateway.auth_token is None
         assert reloaded.agent.max_tokens == 2048
+        # Fresh server constructed from reloaded config still picks up OMNIAGENT_GATEWAY_TOKEN
+        server2 = GatewayServer(reloaded, config_path=cfg_path)
+        assert server2.auth_token == "env-gateway-secret-999"
 
     asyncio.run(run())
 
@@ -481,3 +489,144 @@ vm.runInContext(
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_expired_websocket_does_not_receive_outbound_approval_broadcasts(tmp_path, monkeypatch):
+    """AUTH-07: expired cookie WS must not receive approval_required/resolved without inbound traffic."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    async def run():
+        token = "broadcast-auth-token-123"
+        event_bus = EventBus()
+        approval_manager = ApprovalManager(storage_dir=tmp_path / "approvals")
+        fake_agent = SimpleNamespace(event_bus=event_bus, approval_manager=approval_manager)
+        server = GatewayServer(
+            OmniAgentConfig(gateway=GatewayConfig(auth_token=token, require_auth=True)),
+            agent=fake_agent,
+        )
+
+        async with TestClient(TestServer(server.app)) as client:
+            bearer_headers = {"Authorization": f"Bearer {token}"}
+            assert (await client.post("/api/auth/login", json={"token": token})).status == 200
+
+            async with client.ws_connect("/ws") as cookie_ws, client.ws_connect(
+                "/ws", headers=bearer_headers
+            ) as bearer_ws:
+                # Expire the browser session with NO inbound WS message
+                for sess_key in list(server._browser_sessions.keys()):
+                    server._browser_sessions[sess_key] = 0.0
+
+                req = approval_manager.request_approval("exec_bash", "Sensitive op", "high")
+                await event_bus.emit(
+                    AgentEvent(
+                        type=EventType.APPROVAL_REQUESTED,
+                        data={
+                            "request_id": req.id,
+                            "tool": "bash",
+                            "params": {"command": "secret_arg"},
+                            "description": req.description,
+                            "risk_level": "high",
+                        },
+                    )
+                )
+
+                # Expired cookie WS must be closed with 4401 and receive NO approval payload
+                cookie_msg = await cookie_ws.receive(timeout=2.0)
+                assert cookie_msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED)
+                if cookie_msg.type == aiohttp.WSMsgType.CLOSE:
+                    assert cookie_msg.data == 4401
+
+                # Authorized Bearer WS still receives both approval_required and approval_resolved
+                bearer_req = await bearer_ws.receive_json(timeout=2.0)
+                assert bearer_req["type"] == "approval_required"
+                assert bearer_req["request_id"] == req.id
+
+                assert (
+                    await client.post(f"/api/approvals/{req.id}/approve", headers=bearer_headers)
+                ).status == 200
+                bearer_res = await bearer_ws.receive_json(timeout=2.0)
+                assert bearer_res == {"type": "approval_resolved", "request_id": req.id, "decision": "approve"}
+
+    asyncio.run(run())
+
+
+def test_unresolved_env_placeholder_auth_token_is_rejected(tmp_path, monkeypatch):
+    """AUTH-08: unresolved ${VAR} template string must never be accepted as a live auth token."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("MISSING_GATEWAY_TOKEN", raising=False)
+
+    cfg_path = tmp_path / "unresolved.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump({"gateway": {"auth_token": "${MISSING_GATEWAY_TOKEN}", "require_auth": True}}),
+        encoding="utf-8",
+    )
+    loaded = load_config(cfg_path)
+    with pytest.raises(ValueError, match="unresolved environment variable placeholder"):
+        GatewayServer(loaded, config_path=cfg_path)
+
+
+def test_config_reload_updates_live_auth_policy_and_revokes_stale_sessions(tmp_path, monkeypatch):
+    """AUTH-09: POST /api/config/reload must atomically apply rotated auth_token and close old WS."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    cfg_path = tmp_path / "live_auth.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump({"gateway": {"auth_token": "old-token-111", "require_auth": True}}),
+        encoding="utf-8",
+    )
+
+    async def run():
+        loaded = load_config(cfg_path)
+        server = GatewayServer(loaded, config_path=cfg_path)
+
+        async with TestClient(TestServer(server.app)) as client:
+            old_headers = {"Authorization": "Bearer old-token-111"}
+            new_headers = {"Authorization": "Bearer new-token-222"}
+
+            # Open a browser-session WS authenticated under the old token
+            assert (await client.post("/api/auth/login", json={"token": "old-token-111"})).status == 200
+            async with client.ws_connect("/ws") as old_cookie_ws:
+                # Rotate token on disk and trigger reload
+                cfg_path.write_text(
+                    yaml.safe_dump({"gateway": {"auth_token": "new-token-222", "require_auth": True}}),
+                    encoding="utf-8",
+                )
+                reload_resp = await client.post("/api/config/reload", headers=old_headers)
+                assert reload_resp.status == 200
+
+                # Old browser-session WS must be closed on token rotation
+                close_msg = await old_cookie_ws.receive(timeout=2.0)
+                assert close_msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED)
+
+            # Old token is now rejected, new token is accepted
+            assert (await client.get("/api/sessions", headers=old_headers)).status == 401
+            assert (await client.get("/api/sessions", headers=new_headers)).status == 200
+
+            # Reloading a file with an unresolved placeholder fails cleanly without breaking live auth
+            cfg_path.write_text(
+                yaml.safe_dump({"gateway": {"auth_token": "${UNSET_VAR}", "require_auth": True}}),
+                encoding="utf-8",
+            )
+            bad_reload = await client.post("/api/config/reload", headers=new_headers)
+            assert bad_reload.status == 400
+            assert (await client.get("/api/sessions", headers=new_headers)).status == 200
+
+    asyncio.run(run())
+
+
+def test_cli_config_export_does_not_leak_env_gateway_token_and_serve_aborts_on_bad_config(tmp_path, monkeypatch):
+    """CONFIG-06 & CONFIG-07: CLI export never persists OMNIAGENT_GATEWAY_TOKEN; serve aborts on bad --config."""
+    monkeypatch.setenv("OMNIAGENT_GATEWAY_TOKEN", "super-secret-env-token-xyz")
+    out_file = tmp_path / "exported.yaml"
+
+    runner = CliRunner()
+    res = runner.invoke(cli_main, ["config", "--output", str(out_file)])
+    assert res.exit_code == 0, res.output
+    exported_text = out_file.read_text(encoding="utf-8")
+    assert "super-secret-env-token-xyz" not in exported_text
+
+    # Explicitly passed broken --config must abort `serve` instead of falling back to default config
+    broken_cfg = tmp_path / "broken.yaml"
+    broken_cfg.write_text("not: [valid: yaml", encoding="utf-8")
+    res_serve = runner.invoke(cli_main, ["--config", str(broken_cfg), "serve"])
+    assert res_serve.exit_code != 0
+    assert "Aborting gateway startup" in res_serve.output
