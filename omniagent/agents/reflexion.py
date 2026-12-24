@@ -1379,43 +1379,11 @@ Citations: include Source: <path#line> when it helps the user verify memory snip
     def _is_safe_bash_command(command: str) -> bool:
         """Check if a bash command is safe (read-only, no side effects).
 
-        Safe commands: ls, find, grep, cat, head, tail, wc, echo, pwd,
-        which, type, file, stat, date, whoami, uname, env (read-only),
-        and their chained versions with pipes/redirects to /dev/null.
+        Delegates to the shared fail-closed read-only Bash classifier.
         """
-        import re as _re
+        from omniagent.security.bash_safety import is_safe_read_only_bash_command
 
-        cmd = command.strip()
-        if not cmd:
-            return True
-
-        # Block anything with shell operators that could cause side effects
-        dangerous_patterns = [
-            r'\brm\b', r'\bmv\b', r'\bcp\b', r'\bchmod\b', r'\bchown\b',
-            r'\bmkdir\b', r'\brmdir\b', r'\btouch\b', r'\btee\b',
-            r'\bsudo\b', r'\bsu\b', r'\bkill\b', r'\bkillall\b',
-            r'\bsh\b', r'\bbash\b', r'\bzsh\b', r'\beval\b', r'\bexec\b',
-            r'\bsource\b', r'\bdot\b', r'\bwget\b', r'\bcurl\b',
-            r'\bpython\b', r'\bnode\b', r'\bnpm\b', r'\bpip\b',
-            r'\bgit\s+(push|reset|clean|checkout\b(?!\s--))',
-            r'>\s*(?!/dev/null)',  # redirect to file (not /dev/null)
-            r'\$\(',  # command substitution
-        ]
-        for pat in dangerous_patterns:
-            if _re.search(pat, cmd):
-                return False
-
-        # Allow known safe commands
-        safe_commands = {
-            'ls', 'find', 'grep', 'cat', 'head', 'tail', 'wc',
-            'echo', 'pwd', 'which', 'type', 'file', 'stat',
-            'date', 'whoami', 'uname', 'id', 'env', 'printenv',
-            'sort', 'uniq', 'cut', 'tr', 'diff', 'wc',
-            'basename', 'dirname', 'realpath', 'readlink',
-        }
-        first_word = cmd.split()[0] if cmd.split() else ''
-        base_cmd = first_word.split('/')[-1]  # handle /usr/bin/ls
-        return base_cmd in safe_commands
+        return is_safe_read_only_bash_command(command)
 
     async def _execute_single_action(
         self, action: Dict[str, Any]
@@ -1493,9 +1461,13 @@ Citations: include Source: <path#line> when it helps the user verify memory snip
         guardian_notes = ""
         guardian_review_result = None
         if self._guardian:
+            policy_risk_level = "low"
+            if self.enable_security and self.policy and self.policy.requires_approval(tool_name):
+                policy_risk_level = "high" if tool_name == "bash" else "medium"
             should_review, _reason = self._guardian.should_activate_for_tool_call(
                 tool_name=tool_name,
                 tool_params=params,
+                policy_risk_level=policy_risk_level,
             )
             if should_review:
                 try:
@@ -1969,8 +1941,13 @@ Do NOT write code or tool calls. Only provide the reflection."""
             # Check policy
             if not self.policy.is_allowed(tool_name):
                 if self.policy.requires_approval(tool_name):
-                    # Auto-approve safe read-only bash commands
-                    if tool_name == "bash" and self._is_safe_bash_command(params.get("command", "")):
+                    # Auto-approve safe read-only bash commands only if Guardian did not flag issues
+                    guardian_passed = guardian_review_result is None or guardian_review_result.passed
+                    if (
+                        tool_name == "bash"
+                        and guardian_passed
+                        and self._is_safe_bash_command(params.get("command", ""))
+                    ):
                         pass  # Skip approval for safe commands
                     else:
                         # Request approval
@@ -1978,7 +1955,13 @@ Do NOT write code or tool calls. Only provide the reflection."""
                         risk_level = "medium"
                         description = f"Execute {tool_name} with params: {params}"
                         if guardian_review_result and not guardian_review_result.passed:
-                            risk_level = guardian_review_result.risk_level
+                            # Never downgrade a Guardian-flagged call to "low", which would
+                            # be auto-approved when auto_approve_low_risk is enabled.
+                            risk_level = (
+                                "medium"
+                                if guardian_review_result.risk_level == "low"
+                                else guardian_review_result.risk_level
+                            )
                             findings_str = "; ".join(guardian_review_result.findings) if guardian_review_result.findings else "Risk assessed"
                             description = (
                                 f"⚠️ Guardian detected {guardian_review_result.risk_level} risk: {findings_str}\n"
