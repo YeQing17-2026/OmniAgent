@@ -210,6 +210,22 @@ class GatewayConfig(BaseModel):
         gt=0,
         description="Session timeout in seconds"
     )
+    require_auth: bool = Field(
+        default=True,
+        description="Require token authentication for Gateway HTTP and WebSocket endpoints"
+    )
+    auth_token: Optional[str] = Field(
+        default_factory=lambda: os.getenv("OMNIAGENT_GATEWAY_TOKEN"),
+        description="Bearer token for Gateway authentication (auto-generated at startup if omitted)"
+    )
+    allowed_origins: List[str] = Field(
+        default_factory=list,
+        description="Additional allowed Origin headers for WebSocket and HTTP requests"
+    )
+    trusted_hosts: List[str] = Field(
+        default_factory=list,
+        description="Explicitly trusted Host headers (required for non-loopback hosts when binding 0.0.0.0/::)"
+    )
 
 
 class ChannelsConfig(BaseModel):

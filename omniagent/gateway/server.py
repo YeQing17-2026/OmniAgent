@@ -1,12 +1,15 @@
 """Gateway WebSocket server for OmniAgent."""
 
 import asyncio
+import hmac
+import ipaddress
 import json
 import re
 import secrets
 import time
 from pathlib import Path
-from typing import Dict, Optional, TYPE_CHECKING
+from typing import Dict, Optional, Set, Tuple, TYPE_CHECKING
+from urllib.parse import urlparse
 
 from aiohttp import web, WSMsgType
 
@@ -19,6 +22,93 @@ if TYPE_CHECKING:
     from omniagent.agents.reflexion import ReflexionAgent
 
 logger = get_logger(__name__)
+
+_SESSION_COOKIE_NAME = "omniagent_gateway_session"
+_SESSION_COOKIE_TTL_SECONDS = 86400.0
+_BOOTSTRAP_CODE_TTL_SECONDS = 300.0
+_WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", ""})
+_VALID_HOST_RE = re.compile(r"\A[A-Za-z0-9._:-]{1,255}\Z")
+_JSON_REQUIRED_ENDPOINTS = frozenset(
+    {
+        ("POST", "/message"),
+        ("PATCH", "/api/config"),
+        ("POST", "/api/auth/login"),
+    }
+)
+
+
+def _normalize_host(host: str) -> str:
+    """Normalize a hostname or IP literal (including expanded IPv6 forms)."""
+    cleaned = host.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    try:
+        return str(ipaddress.ip_address(cleaned))
+    except ValueError:
+        return cleaned
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return True if *host* is localhost or any IPv4/IPv6 loopback address."""
+    normalized = _normalize_host(host)
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def format_gateway_access_host(bind_host: str) -> str:
+    """Format a bind host into a browser-usable URL host (mapping wildcards to loopback)."""
+    normalized = _normalize_host(bind_host or "")
+    if normalized in ("0.0.0.0", ""):
+        return "127.0.0.1"
+    if normalized == "::":
+        return "[::1]"
+    if ":" in normalized:
+        return f"[{normalized}]"
+    return normalized
+
+
+def _parse_host_header(raw_host: str, default_port: int) -> Optional[Tuple[str, int]]:
+    """Parse an HTTP Host header into (normalized_host, port), or None if invalid."""
+    if not raw_host or any(ch.isspace() or ord(ch) < 32 for ch in raw_host):
+        return None
+
+    host_str = raw_host.strip()
+    if host_str.startswith("["):
+        end_bracket = host_str.find("]")
+        if end_bracket <= 1:
+            return None
+        host_part = host_str[1:end_bracket]
+        rest = host_str[end_bracket + 1 :]
+        if not rest:
+            port = default_port
+        elif rest.startswith(":") and rest[1:].isdigit():
+            port = int(rest[1:])
+        else:
+            return None
+        try:
+            host_part = str(ipaddress.ip_address(host_part))
+        except ValueError:
+            return None
+    else:
+        if host_str.count(":") > 1:
+            return None
+        if ":" in host_str:
+            host_part, port_str = host_str.rsplit(":", 1)
+            if not port_str.isdigit():
+                return None
+            port = int(port_str)
+        else:
+            host_part = host_str
+            port = default_port
+        host_part = _normalize_host(host_part)
+
+    if not host_part or not _VALID_HOST_RE.match(host_part) or not (1 <= port <= 65535):
+        return None
+    return host_part, port
 
 
 class GatewayServer:
@@ -45,6 +135,39 @@ class GatewayServer:
         self.port = config.gateway.port
         self._start_time = time.time()
 
+        # Authentication and Origin/Host policy
+        self.require_auth: bool = bool(getattr(config.gateway, "require_auth", True))
+        configured_token = getattr(config.gateway, "auth_token", None)
+        if self.require_auth:
+            self.auth_token: Optional[str] = (
+                configured_token if configured_token else secrets.token_urlsafe(32)
+            )
+            self._token_auto_generated: bool = not bool(configured_token)
+        else:
+            self.auth_token = configured_token
+            self._token_auto_generated = False
+
+        raw_allowed_origins = getattr(config.gateway, "allowed_origins", None) or []
+        self.allowed_origins: Set[str] = {
+            origin.rstrip("/") for origin in raw_allowed_origins if isinstance(origin, str) and origin.strip()
+        }
+
+        raw_trusted_hosts = getattr(config.gateway, "trusted_hosts", None) or []
+        self.trusted_hosts: Set[str] = {
+            _normalize_host(h) for h in raw_trusted_hosts if isinstance(h, str) and h.strip()
+        }
+        for origin in self.allowed_origins:
+            try:
+                parsed_origin = urlparse(origin)
+                if parsed_origin.hostname:
+                    self.trusted_hosts.add(_normalize_host(parsed_origin.hostname))
+            except ValueError:
+                continue
+
+        # Separate revocable browser sessions & single-use bootstrap login codes
+        self._browser_sessions: Dict[str, float] = {}
+        self._bootstrap_codes: Dict[str, float] = {}
+
         # Session management
         sessions_dir = Path.home() / ".omniagent" / "sessions"
         self.session_manager = SessionManager(
@@ -59,14 +182,17 @@ class GatewayServer:
         self.channel_manager = None
         self.message_bus = None
 
-        # WebSocket connections
-        self.connections: Dict[str, web.WebSocketResponse] = {}
+        # WebSocket connections (and optional bound browser session token per connection)
+        self.connections: Dict[int, web.WebSocketResponse] = {}
+        self.connection_sessions: Dict[int, Optional[str]] = {}
 
         # Application
-        self.app = web.Application()
+        self.app = web.Application(middlewares=[self._security_middleware])
         self.app.router.add_get("/ws", self.websocket_handler)
         self.app.router.add_get("/health", self.health_handler)
         self.app.router.add_post("/message", self.http_message_handler)
+        self.app.router.add_post("/api/auth/login", self.auth_login_handler)
+        self.app.router.add_post("/api/auth/logout", self.auth_logout_handler)
         self.app.router.add_get("/", self.web_ui_handler)
 
         # API context and routes
@@ -90,6 +216,274 @@ class GatewayServer:
         # Setup approval event forwarding if agent is available
         if agent is not None:
             self._setup_approval_events(agent)
+
+    @staticmethod
+    def _constant_time_equals(candidate: Optional[str], expected: Optional[str]) -> bool:
+        """UTF-8 safe constant-time string comparison (never raises TypeError on non-ASCII)."""
+        if not isinstance(candidate, str) or not isinstance(expected, str) or not candidate or not expected:
+            return False
+        return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+    def _matches_token(self, candidate: Optional[str]) -> bool:
+        """Constant-time comparison against the active gateway API auth token."""
+        return self._constant_time_equals(candidate, self.auth_token)
+
+    def create_bootstrap_code(self, ttl_seconds: float = _BOOTSTRAP_CODE_TTL_SECONDS) -> str:
+        """Issue a short-lived, single-use login code for one-click Web UI bootstrap."""
+        self._prune_auth_stores()
+        code = secrets.token_urlsafe(32)
+        self._bootstrap_codes[code] = time.time() + ttl_seconds
+        return code
+
+    def _consume_bootstrap_code(self, candidate: Optional[str]) -> bool:
+        """Validate and atomically consume a single-use bootstrap login code."""
+        self._prune_auth_stores()
+        if not isinstance(candidate, str) or not candidate:
+            return False
+        now = time.time()
+        matched_key: Optional[str] = None
+        for code, expires_at in list(self._bootstrap_codes.items()):
+            if expires_at > now and self._constant_time_equals(candidate, code):
+                matched_key = code
+                break
+        if matched_key is None:
+            return False
+        self._bootstrap_codes.pop(matched_key, None)
+        return True
+
+    def _issue_browser_session(self, ttl_seconds: float = _SESSION_COOKIE_TTL_SECONDS) -> str:
+        """Mint a separate revocable browser session token (distinct from the API Bearer token)."""
+        self._prune_auth_stores()
+        session_token = secrets.token_urlsafe(32)
+        self._browser_sessions[session_token] = time.time() + ttl_seconds
+        return session_token
+
+    def _match_browser_session(self, candidate: Optional[str]) -> Optional[str]:
+        """Return the canonical active session key if *candidate* is valid and unexpired."""
+        self._prune_auth_stores()
+        if not isinstance(candidate, str) or not candidate:
+            return None
+        now = time.time()
+        for session_token, expires_at in list(self._browser_sessions.items()):
+            if expires_at > now and self._constant_time_equals(candidate, session_token):
+                return session_token
+        return None
+
+    def _is_valid_browser_session(self, candidate: Optional[str]) -> bool:
+        return self._match_browser_session(candidate) is not None
+
+    async def _close_session_websockets(self, session_token: str, reason: bytes = b"Session revoked") -> None:
+        """Close all live WebSocket connections bound to a revoked or expired browser session."""
+        for conn_id, bound_session in list(self.connection_sessions.items()):
+            if bound_session is not None and self._constant_time_equals(bound_session, session_token):
+                ws = self.connections.get(conn_id)
+                self.connections.pop(conn_id, None)
+                self.connection_sessions.pop(conn_id, None)
+                if ws is not None and not ws.closed:
+                    try:
+                        await ws.close(code=4401, message=reason)
+                    except Exception:
+                        pass
+
+    async def _revoke_browser_session(self, candidate: Optional[str]) -> None:
+        """Revoke a browser session cookie token and close any WebSockets bound to it."""
+        if not isinstance(candidate, str) or not candidate:
+            return
+        revoked: Optional[str] = None
+        for session_token in list(self._browser_sessions.keys()):
+            if self._constant_time_equals(candidate, session_token):
+                self._browser_sessions.pop(session_token, None)
+                revoked = session_token
+                break
+        if revoked is not None:
+            await self._close_session_websockets(revoked, reason=b"Session revoked")
+
+    def _prune_auth_stores(self) -> None:
+        now = time.time()
+        for code, exp in list(self._bootstrap_codes.items()):
+            if exp <= now:
+                self._bootstrap_codes.pop(code, None)
+        for sess, exp in list(self._browser_sessions.items()):
+            if exp <= now:
+                self._browser_sessions.pop(sess, None)
+
+    def _is_valid_host(self, request: web.Request) -> Optional[Tuple[str, int]]:
+        """Validate Host header against bind address and trusted_hosts to prevent DNS rebinding."""
+        default_port = 443 if request.scheme == "https" else 80
+        parsed = _parse_host_header(request.headers.get("Host", ""), default_port)
+        if parsed is None:
+            return None
+
+        req_host, _ = parsed
+        bind_host = _normalize_host(self.host or "")
+
+        if _is_loopback_host(req_host) or req_host in self.trusted_hosts:
+            return parsed
+
+        # For specific non-wildcard bind addresses, allow matching the bound host itself.
+        # For wildcard binds (0.0.0.0 / ::), non-loopback hosts MUST be in trusted_hosts.
+        if bind_host not in _WILDCARD_HOSTS and req_host == bind_host:
+            return parsed
+
+        return None
+
+    def _is_allowed_origin(self, origin: str, request: web.Request, parsed_host: Tuple[str, int]) -> bool:
+        """Validate Origin header to block CSWSH and cross-site requests."""
+        normalized = origin.strip().rstrip("/")
+        if not normalized or normalized.lower() == "null":
+            return False
+        if normalized in self.allowed_origins:
+            return True
+
+        try:
+            parsed = urlparse(normalized)
+            origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            return False
+
+        if parsed.scheme not in ("http", "https"):
+            return False
+        if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+            return False
+        if parsed.scheme != request.scheme:
+            return False
+
+        if not parsed.hostname:
+            return False
+        origin_host = _normalize_host(parsed.hostname)
+
+        req_host, req_port = parsed_host
+        if origin_port != req_port:
+            return False
+        if origin_host == req_host:
+            return True
+        if _is_loopback_host(origin_host) and _is_loopback_host(req_host):
+            return True
+        return False
+
+    def _resolve_request_auth(self, request: web.Request) -> Tuple[bool, Optional[str]]:
+        """Return (is_authenticated, bound_browser_session_or_none)."""
+        if not self.require_auth:
+            return True, None
+
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header:
+            parts = auth_header.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                if self._matches_token(parts[1].strip()):
+                    return True, None
+
+        header_token = request.headers.get("X-OmniAgent-Token")
+        if self._matches_token(header_token):
+            return True, None
+
+        cookie_token = request.cookies.get(_SESSION_COOKIE_NAME)
+        matched_session = self._match_browser_session(cookie_token)
+        if matched_session is not None:
+            return True, matched_session
+
+        return False, None
+
+    def _is_authenticated(self, request: web.Request) -> bool:
+        ok, _ = self._resolve_request_auth(request)
+        return ok
+
+    @staticmethod
+    def _requires_json_content_type(request: web.Request) -> bool:
+        """Return True if this mutation route requires Content-Type: application/json."""
+        if (request.method, request.path) in _JSON_REQUIRED_ENDPOINTS:
+            return True
+        if request.method == "PATCH" and request.path.startswith("/api/sessions/"):
+            return True
+        if request.method == "POST" and request.path == "/api/sessions":
+            content_length = request.headers.get("Content-Length")
+            has_body = (
+                bool(request.headers.get("Transfer-Encoding"))
+                or (content_length is not None and content_length.isdigit() and int(content_length) > 0)
+            )
+            return has_body
+        return False
+
+    @web.middleware
+    async def _security_middleware(self, request: web.Request, handler):
+        """Enforce Host validation, Origin checks, Content-Type, and authentication."""
+        parsed_host = self._is_valid_host(request)
+        if parsed_host is None:
+            logger.warning("gateway_forbidden_host", host=request.headers.get("Host", ""), path=request.path)
+            return web.json_response({"error": "Forbidden host"}, status=403)
+
+        origin = request.headers.get("Origin")
+        if origin is not None and not self._is_allowed_origin(origin, request, parsed_host):
+            logger.warning("gateway_forbidden_origin", origin=origin, path=request.path)
+            return web.json_response({"error": "Forbidden origin"}, status=403)
+
+        if self._requires_json_content_type(request):
+            if request.content_type != "application/json":
+                return web.json_response(
+                    {"error": "Content-Type must be application/json"},
+                    status=415,
+                )
+
+        if self.require_auth:
+            public_paths = {"/", "/health", "/api/auth/login", "/api/auth/logout"}
+            if request.path not in public_paths:
+                authenticated, bound_session = self._resolve_request_auth(request)
+                if not authenticated:
+                    return web.json_response(
+                        {"error": "Unauthorized"},
+                        status=401,
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+                request["bound_browser_session"] = bound_session
+
+        return await handler(request)
+
+    def _set_session_cookie(self, response: web.StreamResponse, request: web.Request, session_token: str) -> None:
+        """Attach an HttpOnly SameSite=Strict revocable browser session cookie."""
+        response.set_cookie(
+            _SESSION_COOKIE_NAME,
+            session_token,
+            httponly=True,
+            samesite="Strict",
+            secure=(request.scheme == "https"),
+            path="/",
+        )
+
+    async def auth_login_handler(self, request: web.Request) -> web.Response:
+        """POST /api/auth/login -- exchange API token for a separate revocable session cookie."""
+        if not self.require_auth:
+            return web.json_response({"status": "authenticated"})
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON"}, status=400)
+
+        if not isinstance(payload, dict):
+            return web.json_response({"error": "Body must be a JSON object"}, status=400)
+
+        token = payload.get("token")
+        if not isinstance(token, str) or not self._matches_token(token.strip()):
+            return web.json_response({"error": "Invalid authentication token"}, status=401)
+
+        session_token = self._issue_browser_session()
+        response = web.json_response(
+            {"status": "authenticated"},
+            headers={"Cache-Control": "no-store"},
+        )
+        self._set_session_cookie(response, request, session_token)
+        return response
+
+    async def auth_logout_handler(self, request: web.Request) -> web.Response:
+        """POST /api/auth/logout -- revoke current browser session cookie and close its WebSockets."""
+        cookie_token = request.cookies.get(_SESSION_COOKIE_NAME)
+        await self._revoke_browser_session(cookie_token)
+        response = web.json_response(
+            {"status": "logged_out"},
+            headers={"Cache-Control": "no-store"},
+        )
+        response.del_cookie(_SESSION_COOKIE_NAME, path="/")
+        return response
 
     def setup_channels(self) -> None:
         """Initialize channel system if channels are configured."""
@@ -145,14 +539,19 @@ class GatewayServer:
         ws = web.WebSocketResponse()
         await ws.prepare(request)
 
-        # Generate connection ID
+        # Generate connection ID and bind browser session if cookie-authenticated
         connection_id = id(ws)
+        bound_session = request.get("bound_browser_session")
         self.connections[connection_id] = ws
+        self.connection_sessions[connection_id] = bound_session
 
         logger.info("websocket_connected", connection_id=connection_id)
 
         try:
             async for msg in ws:
+                if bound_session is not None and not self._is_valid_browser_session(bound_session):
+                    await ws.close(code=4401, message=b"Session expired")
+                    break
                 if msg.type == WSMsgType.TEXT:
                     await self._handle_message(ws, msg.data, connection_id)
                 elif msg.type == WSMsgType.ERROR:
@@ -163,6 +562,7 @@ class GatewayServer:
                     )
         finally:
             self.connections.pop(connection_id, None)
+            self.connection_sessions.pop(connection_id, None)
             logger.info("websocket_disconnected", connection_id=connection_id)
 
         return ws
@@ -257,7 +657,19 @@ class GatewayServer:
             await ws.send_json({"error": "Message handling failed"})
 
     async def web_ui_handler(self, request: web.Request) -> web.Response:
-        """Serve the web chat UI with nonce-based CSP and security headers."""
+        """Serve the web chat UI with single-use ?code= bootstrap and nonce-based CSP."""
+        query_code = request.query.get("code")
+        if self.require_auth and query_code is not None:
+            if not self._consume_bootstrap_code(query_code):
+                return web.json_response({"error": "Invalid or expired bootstrap code"}, status=401)
+            session_token = self._issue_browser_session()
+            redirect_resp = web.Response(
+                status=302,
+                headers={"Location": "/", "Cache-Control": "no-store"},
+            )
+            self._set_session_cookie(redirect_resp, request, session_token)
+            return redirect_resp
+
         html_path = Path(__file__).parent / "web_ui.html"
         nonce = secrets.token_urlsafe(16)
         try:
@@ -297,12 +709,11 @@ class GatewayServer:
         """
         Health check endpoint.
 
-        Args:
-            request: HTTP request
-
-        Returns:
-            Health status
+        Returns minimal status when unauthenticated and detailed metrics when authenticated.
         """
+        if self.require_auth and not self._is_authenticated(request):
+            return web.json_response({"status": "healthy"})
+
         status = {
             "status": "healthy",
             "sessions": len(self.session_manager.sessions),
@@ -495,6 +906,9 @@ class GatewayServer:
                 cleaned = self.session_manager.cleanup_expired_sessions()
                 if cleaned > 0:
                     logger.info("sessions_cleaned", count=cleaned)
+                for conn_id, bound_session in list(self.connection_sessions.items()):
+                    if bound_session is not None and not self._is_valid_browser_session(bound_session):
+                        await self._close_session_websockets(bound_session, reason=b"Session expired")
             except Exception as e:
                 logger.error("cleanup_error", error=str(e))
 

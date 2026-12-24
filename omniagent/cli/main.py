@@ -58,6 +58,7 @@ def serve(ctx: click.Context, host: str, port: int, verbose: bool) -> None:
     """Start the OmniAgent gateway server."""
     from omniagent.infra import setup_logging
     from omniagent.gateway import GatewayServer
+    from omniagent.gateway.server import format_gateway_access_host
     from omniagent.agents import ReflexionAgent
 
     # Setup logging
@@ -106,10 +107,25 @@ def serve(ctx: click.Context, host: str, port: int, verbose: bool) -> None:
 
     server.router.set_agent_handler(agent_handler)
 
+    access_host = format_gateway_access_host(config.gateway.host)
     click.echo("Gateway server ready!")
-    click.echo(f"Web UI: http://{config.gateway.host}:{config.gateway.port}/")
-    click.echo(f"HTTP API: http://{config.gateway.host}:{config.gateway.port}/message")
-    click.echo(f"Health: http://{config.gateway.host}:{config.gateway.port}/health")
+    if server.require_auth and server.auth_token:
+        bootstrap_code = server.create_bootstrap_code()
+        click.echo(f"Web UI (one-time login): http://{access_host}:{config.gateway.port}/?code={bootstrap_code}")
+        if server._token_auto_generated:
+            click.echo(f"Generated API Token: {server.auth_token}")
+            click.echo("Note: Set OMNIAGENT_GATEWAY_TOKEN or gateway.auth_token to use a persistent token.")
+        else:
+            click.echo("Auth: Enabled (using configured API token)")
+        if config.gateway.host in ("0.0.0.0", "::"):
+            click.echo(
+                "Note: Wildcard bind enforces Host validation. Configure gateway.trusted_hosts "
+                "(or gateway.allowed_origins) for non-loopback hostnames."
+            )
+    else:
+        click.echo(f"Web UI: http://{access_host}:{config.gateway.port}/")
+    click.echo(f"HTTP API: http://{access_host}:{config.gateway.port}/message")
+    click.echo(f"Health: http://{access_host}:{config.gateway.port}/health")
 
     # Show channel info
     try:

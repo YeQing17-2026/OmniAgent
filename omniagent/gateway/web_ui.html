@@ -586,6 +586,39 @@ body {
   margin-right: 4px;
   font-size: 11px;
 }
+#auth-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 17, 23, 0.88);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+#auth-overlay.visible { display: flex; }
+.auth-dialog {
+  width: 100%;
+  max-width: 400px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.auth-dialog h3 { font-size: 16px; }
+.auth-dialog p { font-size: 13px; color: var(--text-secondary); line-height: 1.5; }
+.auth-dialog input {
+  width: 100%;
+  padding: 10px 12px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.auth-error { font-size: 12px; color: var(--danger); min-height: 16px; }
 </style>
 </head>
 <body>
@@ -824,13 +857,72 @@ body {
   </div>
 </div>
 
+<!-- Auth Modal -->
+<div id="auth-overlay">
+  <form class="auth-dialog" id="auth-form">
+    <h3>Gateway Authentication</h3>
+    <p>Enter the Gateway API token printed by <code>omniagent serve</code> (or set via <code>OMNIAGENT_GATEWAY_TOKEN</code>).</p>
+    <input type="password" id="auth-token-input" placeholder="Paste gateway API token" autocomplete="off" required>
+    <div class="auth-error" id="auth-error"></div>
+    <button class="btn btn-accent" type="submit">Authenticate</button>
+  </form>
+</div>
+
 <script nonce="__CSP_NONCE__">
-// ── API Helper ──────────────────────
+// ── Auth State & API Helper ─────────
+let isAuthenticated = true;
+let wsReconnectTimer = null;
+
+function cancelReconnect() {
+  if (wsReconnectTimer !== null) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+}
+
+function showAuthOverlay(message = '') {
+  isAuthenticated = false;
+  cancelReconnect();
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    try { ws.close(); } catch (_) {}
+  }
+  const overlay = document.getElementById('auth-overlay');
+  const errEl = document.getElementById('auth-error');
+  if (errEl) errEl.textContent = message;
+  if (overlay) overlay.classList.add('visible');
+  document.getElementById('auth-token-input')?.focus();
+}
+
+function hideAuthOverlay() {
+  isAuthenticated = true;
+  const overlay = document.getElementById('auth-overlay');
+  const errEl = document.getElementById('auth-error');
+  if (errEl) errEl.textContent = '';
+  if (overlay) overlay.classList.remove('visible');
+}
+
+async function _parseApiResponse(r) {
+  let data = {};
+  try { data = await r.json(); } catch (_) {}
+  if (r.status === 401) showAuthOverlay(data.error || 'Authentication required');
+  return { data, ok: r.ok, status: r.status };
+}
+
 const api = {
-  async get(path) { const r = await fetch('/api' + path); return { data: await r.json(), ok: r.ok, status: r.status }; },
-  async post(path, body) { const r = await fetch('/api' + path, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) }); return { data: await r.json(), ok: r.ok, status: r.status }; },
-  async patch(path, body) { const r = await fetch('/api' + path, { method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) }); return { data: await r.json(), ok: r.ok, status: r.status }; },
-  async del(path) { const r = await fetch('/api' + path, { method: 'DELETE' }); return { data: await r.json(), ok: r.ok, status: r.status }; },
+  async get(path) { return _parseApiResponse(await fetch('/api' + path)); },
+  async post(path, body) {
+    const opts = { method: 'POST', headers: {'Content-Type': 'application/json'} };
+    if (body !== undefined) opts.body = JSON.stringify(body);
+    return _parseApiResponse(await fetch('/api' + path, opts));
+  },
+  async patch(path, body) {
+    return _parseApiResponse(await fetch('/api' + path, {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    }));
+  },
+  async del(path) { return _parseApiResponse(await fetch('/api' + path, { method: 'DELETE' })); },
 };
 
 // ── Panel Switching ─────────────────
@@ -888,19 +980,32 @@ const statusDot = document.getElementById('status-dot');
 const statusText = document.getElementById('status-text');
 
 function connect() {
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  ws = new WebSocket(proto + '//' + location.host + '/ws');
+  if (!isAuthenticated) return;
+  cancelReconnect();
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
 
-  ws.onopen = () => {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const socket = new WebSocket(proto + '//' + location.host + '/ws');
+  ws = socket;
+  let opened = false;
+
+  socket.onopen = () => {
+    if (ws !== socket) return;
+    opened = true;
     statusDot.classList.remove('disconnected');
     statusText.textContent = 'Connected';
   };
 
-  ws.onmessage = (e) => {
+  socket.onmessage = (e) => {
+    if (ws !== socket) return;
     const data = JSON.parse(e.data);
     if (data.error) {
       appendMsg('error', data.error);
       hideTyping();
+      isSending = false;
+      sendBtn.disabled = false;
       return;
     }
     // Handle approval request from server
@@ -927,13 +1032,39 @@ function connect() {
     sendBtn.disabled = false;
   };
 
-  ws.onclose = () => {
+  socket.onclose = async () => {
+    if (ws !== socket) return;
+    ws = null;
     statusDot.classList.add('disconnected');
+    if (isSending) {
+      isSending = false;
+      sendBtn.disabled = false;
+      hideTyping();
+    }
+    if (!isAuthenticated) {
+      statusText.textContent = 'Auth required';
+      return;
+    }
+    if (!opened) {
+      // Handshake failure (e.g. 401 after gateway restart): probe HTTP auth before retrying
+      try {
+        const probe = await api.get('/sessions');
+        if (probe.status === 401 || !isAuthenticated) {
+          statusText.textContent = 'Auth required';
+          return;
+        }
+      } catch (_) {}
+    }
     statusText.textContent = 'Disconnected';
-    setTimeout(connect, 3000);
+    if (isAuthenticated && wsReconnectTimer === null) {
+      wsReconnectTimer = setTimeout(() => {
+        wsReconnectTimer = null;
+        connect();
+      }, 3000);
+    }
   };
 
-  ws.onerror = () => {};
+  socket.onerror = () => {};
 }
 
 // ── Chat Messages ───────────────────
@@ -1650,9 +1781,37 @@ document.querySelectorAll('.toggle').forEach(toggle => {
   toggle.addEventListener('click', () => toggle.classList.toggle('active'));
 });
 
-// ── Init ────────────────────────────
-connect();
-newSession();
+// ── Auth Form & Bootstrap ───────────
+document.getElementById('auth-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const input = document.getElementById('auth-token-input');
+  const token = (input?.value || '').trim();
+  if (!token) return;
+  const r = await api.post('/auth/login', { token });
+  if (r.ok) {
+    if (input) input.value = '';
+    hideAuthOverlay();
+    await newSession();
+    connect();
+  } else {
+    showAuthOverlay(r.data.error || 'Invalid token');
+  }
+});
+
+async function bootstrap() {
+  const r = await api.post('/sessions', { user_id: 'anonymous', channel_id: 'web' });
+  if (r.ok) {
+    sessionId = r.data.id;
+    approvalCards.clear();
+    chatEl.textContent = '';
+    chatEl.appendChild(welcomeEl);
+    welcomeEl.style.display = '';
+    inputEl.focus();
+    connect();
+  }
+}
+
+bootstrap();
 </script>
 </body>
 </html>
