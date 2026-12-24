@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from omniagent.infra import get_logger
+from omniagent.security.bash_safety import is_safe_read_only_bash_command
 from .llm import LLMMessage
 
 logger = get_logger(__name__)
@@ -37,10 +38,11 @@ _HIGH_RISK_BASH_PATTERNS = [
     (r"\bmkfs\b", "Filesystem formatting"),
     (r"\b(iptables|ufw)\b", "Firewall modification"),
     (r"\b(curl|wget)\b.*\|\s*(bash|sh)\b", "Piped remote script execution"),
-    (r"\bpython\s+-c\s+.*(?:import\s+os|subprocess|shutil)", "Dynamic Python execution"),
+    (r"\bpython\d*\s+-c\s+.*(?:import\s+os|subprocess|shutil)", "Dynamic Python execution"),
     (r"\b(git\s+push\s+--force|git\s+reset\s+--hard)\b", "Destructive git operation"),
     (r"\bsed\s+-i\b.*\$\(", "sed -i with subshell (unpredictable scope)"),
-    (r"\bfind\b.*-exec\s+rm\b", "find + rm combination"),
+    (r"\bfind\b.*-(?:exec|execdir|ok|okdir)\b", "find command execution"),
+    (r"\bfind\b.*-delete\b", "find file deletion"),
 ]
 
 # Write-type tool names
@@ -97,14 +99,6 @@ class GuardianAgent:
     on top of static ToolPolicy.
     """
 
-    _SKIP_REVIEW_COMMANDS = {
-        'ls', 'find', 'grep', 'cat', 'head', 'tail', 'wc',
-        'echo', 'pwd', 'which', 'type', 'file', 'stat',
-        'date', 'whoami', 'uname', 'id', 'env', 'printenv',
-        'sort', 'uniq', 'cut', 'tr', 'diff',
-        'basename', 'dirname', 'realpath', 'readlink',
-    }
-
     def __init__(self, config, main_agent_config):
         """
         Args:
@@ -147,7 +141,7 @@ class GuardianAgent:
         if tool_name == "bash" and self.config.high_risk_bash_always_activate:
             cmd = tool_params.get("command", "")
 
-            # Skip review for simple read-only commands
+            # Skip review only for strictly verified simple read-only commands
             if self._is_read_only_command(cmd):
                 return False, ""
 
@@ -193,18 +187,7 @@ class GuardianAgent:
 
     def _is_read_only_command(self, command: str) -> bool:
         """Check if a bash command is a read-only operation that can skip review."""
-        cmd = command.strip()
-        if not cmd:
-            return True
-        first_word = cmd.split()[0] if cmd.split() else ''
-        base_cmd = first_word.split('/')[-1]
-        if base_cmd in self._SKIP_REVIEW_COMMANDS:
-            # Even read-only commands can match high-risk patterns (e.g. pipe chains)
-            for pattern, _ in _HIGH_RISK_BASH_PATTERNS:
-                if re.search(pattern, command):
-                    return False
-            return True
-        return False
+        return is_safe_read_only_bash_command(command)
 
     def _cache_key(self, tool_name: str, tool_params: Dict[str, Any]) -> str:
         """Generate a cache key for a tool call review."""
