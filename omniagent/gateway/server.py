@@ -536,6 +536,9 @@ class GatewayServer:
                     status=415,
                 )
 
+        # Record policy epoch at authentication/validation time to close handshake races
+        request["auth_policy_epoch"] = self._policy_epoch
+
         if self.require_auth:
             public_paths = {"/", "/health", "/api/auth/login", "/api/auth/logout"}
             if request.path not in public_paths:
@@ -648,13 +651,25 @@ class GatewayServer:
         Returns:
             WebSocket response
         """
+        bound_session = request.get("bound_browser_session")
+        conn_epoch = request.get("auth_policy_epoch", self._policy_epoch)
+        if conn_epoch != self._policy_epoch or (
+            bound_session is not None and not self._is_valid_browser_session(bound_session)
+        ):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+
         ws = web.WebSocketResponse()
         await ws.prepare(request)
 
-        # Generate connection ID, bind browser session, and record current policy epoch
+        # Re-verify policy epoch and browser session after async handshake before registering
+        if conn_epoch != self._policy_epoch or (
+            bound_session is not None and not self._is_valid_browser_session(bound_session)
+        ):
+            await ws.close(code=4401, message=b"Auth policy reloaded")
+            return ws
+
+        # Generate connection ID, bind browser session, and record auth policy epoch
         connection_id = id(ws)
-        bound_session = request.get("bound_browser_session")
-        conn_epoch = self._policy_epoch
         self.connections[connection_id] = ws
         self.connection_sessions[connection_id] = bound_session
         self.connection_policy_epochs[connection_id] = conn_epoch

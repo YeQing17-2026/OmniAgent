@@ -667,6 +667,76 @@ def test_config_reload_updates_live_auth_policy_and_revokes_all_stale_websockets
     asyncio.run(run())
 
 
+def test_websocket_handshake_race_during_policy_reload_is_rejected(tmp_path, monkeypatch):
+    """AUTH-09: WS authenticated before token rotation whose prepare() completes after reload must close 4401."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    cfg_path = tmp_path / "race_auth.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump({"gateway": {"auth_token": "epoch-0-token", "require_auth": True}}),
+        encoding="utf-8",
+    )
+
+    async def run():
+        event_bus = EventBus()
+        approval_manager = ApprovalManager(storage_dir=tmp_path / "approvals")
+        fake_agent = SimpleNamespace(event_bus=event_bus, approval_manager=approval_manager)
+        server = GatewayServer(load_config(cfg_path), agent=fake_agent, config_path=cfg_path)
+
+        entered_prepare = asyncio.Event()
+        allow_prepare_finish = asyncio.Event()
+        orig_prepare = aiohttp.web.WebSocketResponse.prepare
+
+        async def _paused_prepare(self_ws, req):
+            entered_prepare.set()
+            await allow_prepare_finish.wait()
+            return await orig_prepare(self_ws, req)
+
+        monkeypatch.setattr(aiohttp.web.WebSocketResponse, "prepare", _paused_prepare)
+
+        async with TestClient(TestServer(server.app)) as client:
+            old_headers = {"Authorization": "Bearer epoch-0-token"}
+
+            ws_task = asyncio.create_task(client.ws_connect("/ws", headers=old_headers))
+            await asyncio.wait_for(entered_prepare.wait(), timeout=2.0)
+
+            # Rotate token while the WS handshake is mid-prepare
+            cfg_path.write_text(
+                yaml.safe_dump({"gateway": {"auth_token": "epoch-1-token", "require_auth": True}}),
+                encoding="utf-8",
+            )
+            reload_resp = await client.post("/api/config/reload", headers=old_headers)
+            assert reload_resp.status == 200
+
+            allow_prepare_finish.set()
+            ws = await ws_task
+            try:
+                close_msg = await ws.receive(timeout=2.0)
+                assert close_msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED)
+                if close_msg.type == aiohttp.WSMsgType.CLOSE:
+                    assert close_msg.data == 4401
+                assert server.connections == {}
+
+                # Emit an approval broadcast; the rejected WS must not be registered or receive it
+                req = approval_manager.request_approval("exec_bash", "Sensitive", "high")
+                await event_bus.emit(
+                    AgentEvent(
+                        type=EventType.APPROVAL_REQUESTED,
+                        data={
+                            "request_id": req.id,
+                            "tool": "bash",
+                            "params": {"command": "secret"},
+                            "description": req.description,
+                            "risk_level": "high",
+                        },
+                    )
+                )
+                assert ws.closed
+            finally:
+                await ws.close()
+
+    asyncio.run(run())
+
+
 def test_cli_config_export_preserves_env_refs_and_serve_aborts_on_missing_or_bad_config(tmp_path, monkeypatch):
     """CONFIG-06 & CONFIG-07: CLI export preserves ${ENV_VAR} (including includes); serve aborts on missing/bad --config."""
     monkeypatch.setenv("OMNIAGENT_GATEWAY_TOKEN", "super-secret-env-token-xyz")

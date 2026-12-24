@@ -321,4 +321,11 @@ def test_real_reflexion_agent_failure_response_is_sanitized_by_router(tmp_path, 
                 assert "secret-upstream-backend-token-leak" not in ws_body["content"]
                 assert "internal error" in ws_body["content"].lower()
 
+            # /api/health must also sanitize agent.error instead of exposing raw exception text
+            health_resp = await client.get("/api/health")
+            assert health_resp.status == 200
+            health_body = await health_resp.json()
+            assert health_body["agent"]["error"] == "Agent execution error"
+            assert "secret-upstream-backend-token-leak" not in json.dumps(health_body)
+
     asyncio.run(run())

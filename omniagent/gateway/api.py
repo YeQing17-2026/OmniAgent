@@ -656,7 +656,7 @@ async def get_health(request: web.Request) -> web.Response:
             "current_iteration": agent_state.iteration,
             "pending_tool_calls": list(agent_state.pending_tool_calls),
             "total_tool_calls": agent_state.total_tool_calls,
-            "error": agent_state.error,
+            "error": "Agent execution error" if agent_state.error else None,
         }
     else:
         status["agent"] = None
