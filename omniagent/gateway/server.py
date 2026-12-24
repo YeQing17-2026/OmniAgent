@@ -11,7 +11,7 @@ from aiohttp import web, WSMsgType
 from omniagent.config import OmniAgentConfig
 from omniagent.infra import get_logger
 from .router import MessageRouter, IncomingMessage, OutgoingMessage
-from .session import SessionManager
+from .session import InvalidSessionIdError, SessionManager
 
 if TYPE_CHECKING:
     from omniagent.agents.reflexion import ReflexionAgent
@@ -173,6 +173,9 @@ class GatewayServer:
         try:
             # Parse message
             payload = json.loads(data)
+            if not isinstance(payload, dict):
+                await ws.send_json({"error": "Message payload must be a JSON object"})
+                return
             logger.debug("message_received", payload=payload)
 
             # Handle approval response from client
@@ -232,9 +235,15 @@ class GatewayServer:
         except json.JSONDecodeError as e:
             logger.error("invalid_json", error=str(e))
             await ws.send_json({"error": "Invalid JSON"})
+        except InvalidSessionIdError:
+            logger.warning("invalid_ws_session_id")
+            await ws.send_json({"error": "Invalid session_id"})
+        except OSError as e:
+            logger.error("ws_session_storage_error", error=str(e))
+            await ws.send_json({"error": "Failed to persist session"})
         except Exception as e:
             logger.error("message_handling_error", error=str(e))
-            await ws.send_json({"error": str(e)})
+            await ws.send_json({"error": "Message handling failed"})
 
     async def web_ui_handler(self, request: web.Request) -> web.Response:
         """Serve the web chat UI."""
@@ -276,7 +285,13 @@ class GatewayServer:
         """
         try:
             # Parse request
-            payload = await request.json()
+            try:
+                payload = await request.json()
+            except json.JSONDecodeError:
+                return web.json_response({"error": "Invalid JSON"}, status=400)
+
+            if not isinstance(payload, dict):
+                return web.json_response({"error": "Body must be a JSON object"}, status=400)
 
             # Extract fields
             session_id = payload.get("session_id")
@@ -320,9 +335,15 @@ class GatewayServer:
                 "metadata": outgoing.metadata,
             })
 
+        except InvalidSessionIdError:
+            logger.warning("invalid_http_session_id")
+            return web.json_response({"error": "Invalid session_id"}, status=400)
+        except OSError as e:
+            logger.error("http_session_storage_error", error=str(e))
+            return web.json_response({"error": "Failed to persist session"}, status=500)
         except Exception as e:
             logger.error("http_message_error", error=str(e))
-            return web.json_response({"error": str(e)}, status=500)
+            return web.json_response({"error": "Internal server error"}, status=500)
 
     def _setup_approval_events(self, agent: "ReflexionAgent") -> None:
         """Subscribe to approval events and push to WebSocket clients."""

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, List, Optional
 from aiohttp import web
 
 from omniagent.config.loader import DEFAULT_CONFIG_PATH, deep_merge, load_config, save_config
+from omniagent.gateway.session import InvalidSessionIdError, validate_session_id
 from omniagent.infra import get_logger
 from omniagent.config.models import OmniAgentConfig
 
@@ -208,6 +209,10 @@ async def get_session(request: web.Request) -> web.Response:
         return web.json_response({"error": "Session manager not available"}, status=503)
 
     session_id = request.match_info["session_id"]
+    try:
+        validate_session_id(session_id)
+    except InvalidSessionIdError:
+        return web.json_response({"error": "Invalid session_id"}, status=400)
     session = ctx.session_manager.get_session(session_id)
     if session is None:
         return web.json_response({"error": "Session not found"}, status=404)
@@ -221,15 +226,25 @@ async def create_session(request: web.Request) -> web.Response:
     if ctx.session_manager is None:
         return web.json_response({"error": "Session manager not available"}, status=503)
 
-    try:
-        body = await request.json()
-    except Exception:
+    if request.can_read_body:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Body must be a JSON object"}, status=400)
+    else:
         body = {}
 
-    session = ctx.session_manager.create_session(
-        user_id=body.get("user_id", "anonymous"),
-        channel_id=body.get("channel_id", "web"),
-    )
+    try:
+        session = ctx.session_manager.create_session(
+            user_id=body.get("user_id", "anonymous"),
+            channel_id=body.get("channel_id", "web"),
+        )
+    except OSError as e:
+        logger.error("session_create_storage_error", error=str(e))
+        return web.json_response({"error": "Failed to persist session"}, status=500)
+
     return web.json_response(
         {
             "id": session.id,
@@ -248,21 +263,34 @@ async def update_session(request: web.Request) -> web.Response:
 
     session_id = request.match_info["session_id"]
     try:
+        validate_session_id(session_id)
+    except InvalidSessionIdError:
+        return web.json_response({"error": "Invalid session_id"}, status=400)
+    try:
         body = await request.json()
     except Exception:
         return web.json_response({"error": "Invalid JSON"}, status=400)
 
+    if not isinstance(body, dict):
+        return web.json_response({"error": "Body must be a JSON object"}, status=400)
+
     action = body.get("action")
     sm = ctx.session_manager
 
-    if action == "pause":
-        ok = sm.pause_session(session_id)
-    elif action == "resume":
-        ok = sm.resume_session(session_id)
-    elif action == "close":
-        ok = sm.close_session(session_id)
-    else:
-        return web.json_response({"error": f"Invalid action: {action}. Use pause/resume/close"}, status=400)
+    try:
+        if action == "pause":
+            ok = sm.pause_session(session_id)
+        elif action == "resume":
+            ok = sm.resume_session(session_id)
+        elif action == "close":
+            ok = sm.close_session(session_id)
+        else:
+            return web.json_response({"error": f"Invalid action: {action}. Use pause/resume/close"}, status=400)
+    except InvalidSessionIdError:
+        return web.json_response({"error": "Invalid session_id"}, status=400)
+    except OSError as e:
+        logger.error("session_update_storage_error", session_id=session_id, error=str(e))
+        return web.json_response({"error": "Failed to persist session"}, status=500)
 
     if not ok:
         return web.json_response({"error": "Session not found"}, status=404)
@@ -277,14 +305,24 @@ async def delete_session(request: web.Request) -> web.Response:
         return web.json_response({"error": "Session manager not available"}, status=503)
 
     session_id = request.match_info["session_id"]
+    try:
+        validate_session_id(session_id)
+    except InvalidSessionIdError:
+        return web.json_response({"error": "Invalid session_id"}, status=400)
     session = ctx.session_manager.get_session(session_id)
     if session is None:
         return web.json_response({"error": "Session not found"}, status=404)
 
-    # Remove from memory and disk
-    ctx.session_manager.sessions.pop(session_id, None)
-    ctx.session_manager._delete_session(session_id)
+    # Delete on disk before removing from memory so storage failures stay consistent
+    try:
+        ctx.session_manager._delete_session(session_id)
+    except InvalidSessionIdError:
+        return web.json_response({"error": "Invalid session_id"}, status=400)
+    except OSError as e:
+        logger.error("session_delete_storage_error", session_id=session_id, error=str(e))
+        return web.json_response({"error": "Failed to delete session"}, status=500)
 
+    ctx.session_manager.sessions.pop(session_id, None)
     return web.json_response({"status": "deleted"})
 
 
