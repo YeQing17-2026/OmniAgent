@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import secrets
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -164,12 +166,19 @@ class ApprovalManager:
             True if approved, False if not found
         """
         request = self.requests.get(request_id)
-        if not request:
+        if not request or request.status != ApprovalStatus.PENDING:
             return False
 
+        prev_status = request.status
+        prev_decided_at = request.decided_at
         request.status = ApprovalStatus.APPROVED
         request.decided_at = datetime.now()
-        self._save_approval(request)
+        try:
+            self._save_approval(request)
+        except Exception:
+            request.status = prev_status
+            request.decided_at = prev_decided_at
+            raise
 
         # Wake up any coroutine waiting on this request
         event = self._events.get(request_id)
@@ -190,12 +199,19 @@ class ApprovalManager:
             True if denied, False if not found
         """
         request = self.requests.get(request_id)
-        if not request:
+        if not request or request.status != ApprovalStatus.PENDING:
             return False
 
+        prev_status = request.status
+        prev_decided_at = request.decided_at
         request.status = ApprovalStatus.DENIED
         request.decided_at = datetime.now()
-        self._save_approval(request)
+        try:
+            self._save_approval(request)
+        except Exception:
+            request.status = prev_status
+            request.decided_at = prev_decided_at
+            raise
 
         # Wake up any coroutine waiting on this request
         event = self._events.get(request_id)
@@ -232,10 +248,23 @@ class ApprovalManager:
         ]
 
     def _save_approval(self, request: ApprovalRequest) -> None:
-        """Save approval to disk."""
+        """Atomically save approval to disk so mid-write failure never truncates existing state."""
         file_path = self.storage_dir / f"{request.id}.json"
-        with open(file_path, "w", encoding="utf-8") as f:
-            json.dump(request.to_dict(), f, indent=2)
+        tmp_path = self.storage_dir / f".{request.id}.{secrets.token_hex(8)}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(tmp_path), flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(request.to_dict(), f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(str(tmp_path), str(file_path))
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def _load_approvals(self) -> None:
         """Load approvals from disk."""

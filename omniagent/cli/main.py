@@ -28,12 +28,20 @@ def main(ctx: click.Context, config: Path) -> None:
     ctx.ensure_object(dict)
 
     # Load config
-    try:
-        ctx.obj["config"] = load_config(config)
-        ctx.obj["config_path"] = str(config) if config else None
-    except Exception as e:
-        click.echo(f"Error loading config: {e}", err=True)
+    ctx.obj["config_path"] = str(config) if config else None
+    ctx.obj["config_load_error"] = None
+    if config is not None and (not config.exists() or not config.is_file()):
+        err_msg = f"Config file not found: {config}"
+        click.echo(f"Error loading config: {err_msg}", err=True)
+        ctx.obj["config_load_error"] = err_msg
         ctx.obj["config"] = get_default_config()
+    else:
+        try:
+            ctx.obj["config"] = load_config(config)
+        except Exception as e:
+            click.echo(f"Error loading config: {e}", err=True)
+            ctx.obj["config_load_error"] = str(e)
+            ctx.obj["config"] = get_default_config()
 
 
 @main.command()
@@ -58,10 +66,19 @@ def serve(ctx: click.Context, host: str, port: int, verbose: bool) -> None:
     """Start the OmniAgent gateway server."""
     from omniagent.infra import setup_logging
     from omniagent.gateway import GatewayServer
+    from omniagent.gateway.server import format_gateway_access_host
     from omniagent.agents import ReflexionAgent
 
     # Setup logging
     setup_logging(verbose)
+
+    # Abort if an explicitly provided --config file failed to load
+    if ctx.obj.get("config_path") and ctx.obj.get("config_load_error"):
+        click.echo(
+            f"Aborting gateway startup: failed to load --config {ctx.obj['config_path']}",
+            err=True,
+        )
+        ctx.exit(1)
 
     # Get config
     config = ctx.obj["config"]
@@ -93,7 +110,12 @@ def serve(ctx: click.Context, host: str, port: int, verbose: bool) -> None:
     agent = ReflexionAgent(config)
 
     # Create and run server
-    server = GatewayServer(config, agent=agent)
+    raw_config_path = ctx.obj.get("config_path")
+    server = GatewayServer(
+        config,
+        agent=agent,
+        config_path=Path(raw_config_path) if raw_config_path else None,
+    )
 
     # Set agent handler
     async def agent_handler(message):
@@ -101,10 +123,25 @@ def serve(ctx: click.Context, host: str, port: int, verbose: bool) -> None:
 
     server.router.set_agent_handler(agent_handler)
 
+    access_host = format_gateway_access_host(config.gateway.host)
     click.echo("Gateway server ready!")
-    click.echo(f"Web UI: http://{config.gateway.host}:{config.gateway.port}/")
-    click.echo(f"HTTP API: http://{config.gateway.host}:{config.gateway.port}/message")
-    click.echo(f"Health: http://{config.gateway.host}:{config.gateway.port}/health")
+    if server.require_auth and server.auth_token:
+        bootstrap_code = server.create_bootstrap_code()
+        click.echo(f"Web UI (one-time login): http://{access_host}:{config.gateway.port}/?code={bootstrap_code}")
+        if server._token_auto_generated:
+            click.echo(f"Generated API Token: {server.auth_token}")
+            click.echo("Note: Set OMNIAGENT_GATEWAY_TOKEN or gateway.auth_token to use a persistent token.")
+        else:
+            click.echo("Auth: Enabled (using configured API token)")
+        if config.gateway.host in ("0.0.0.0", "::"):
+            click.echo(
+                "Note: Wildcard bind enforces Host validation. Configure gateway.trusted_hosts "
+                "(or gateway.allowed_origins) for non-loopback hostnames."
+            )
+    else:
+        click.echo(f"Web UI: http://{access_host}:{config.gateway.port}/")
+    click.echo(f"HTTP API: http://{access_host}:{config.gateway.port}/message")
+    click.echo(f"Health: http://{access_host}:{config.gateway.port}/health")
 
     # Show channel info
     try:
@@ -130,8 +167,53 @@ def config(ctx: click.Context, output: Path) -> None:
     config_obj = ctx.obj["config"]
 
     if output:
-        # Save config to specified path
-        save_config(config_obj, output)
+        # Export config while preserving ${ENV_VAR} references and never dumping env-resolved secrets
+        import json
+        import yaml
+        from omniagent.config.loader import DEFAULT_CONFIG_PATH, _load_raw_config, deep_merge
+        from omniagent.gateway.api import _is_sensitive_key
+
+        def _strip_secrets(obj):
+            if isinstance(obj, dict):
+                return {k: _strip_secrets(v) for k, v in obj.items() if not _is_sensitive_key(k)}
+            if isinstance(obj, list):
+                return [_strip_secrets(item) for item in obj]
+            return obj
+
+        if ctx.obj.get("config_path") and ctx.obj.get("config_load_error"):
+            click.echo(
+                f"Cannot export config: failed to load --config {ctx.obj['config_path']}",
+                err=True,
+            )
+            ctx.exit(1)
+
+        raw_cfg_path = ctx.obj.get("config_path")
+        source_path = Path(raw_cfg_path) if raw_cfg_path else DEFAULT_CONFIG_PATH
+        if source_path.exists() and source_path.is_file():
+            raw_data = _load_raw_config(source_path)
+            includes = raw_data.pop("includes", [])
+            if isinstance(includes, list):
+                for inc in includes:
+                    if not isinstance(inc, str) or not inc:
+                        continue
+                    inc_path = Path(inc)
+                    if not inc_path.is_absolute():
+                        inc_path = (source_path.parent / inc).resolve()
+                    if inc_path.exists():
+                        raw_data = deep_merge(raw_data, _load_raw_config(inc_path))
+            export_data = raw_data
+        else:
+            export_data = _strip_secrets(config_obj.model_dump(mode="json"))
+
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if output.suffix.lower() in (".yaml", ".yml"):
+            with open(output, "w", encoding="utf-8") as f:
+                yaml.safe_dump(export_data, f, default_flow_style=False)
+        elif output.suffix.lower() == ".json":
+            with open(output, "w", encoding="utf-8") as f:
+                json.dump(export_data, f, indent=2)
+        else:
+            save_config(config_obj, output)
         click.echo(f"Config saved to: {output}")
     else:
         # Show current config
