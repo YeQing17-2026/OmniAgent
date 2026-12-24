@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import secrets
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -246,10 +248,23 @@ class ApprovalManager:
         ]
 
     def _save_approval(self, request: ApprovalRequest) -> None:
-        """Save approval to disk."""
+        """Atomically save approval to disk so mid-write failure never truncates existing state."""
         file_path = self.storage_dir / f"{request.id}.json"
-        with open(file_path, "w", encoding="utf-8") as f:
-            json.dump(request.to_dict(), f, indent=2)
+        tmp_path = self.storage_dir / f".{request.id}.{secrets.token_hex(8)}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(tmp_path), flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(request.to_dict(), f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(str(tmp_path), str(file_path))
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def _load_approvals(self) -> None:
         """Load approvals from disk."""

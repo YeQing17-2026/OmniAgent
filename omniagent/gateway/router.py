@@ -152,6 +152,25 @@ class MessageRouter:
 
         try:
             response = await self.agent_handler(message)
+            # Sanitize internal exception details returned via failed AgentResult responses
+            meta = response.metadata if isinstance(response.metadata, dict) else {}
+            if (
+                meta.get("success") is False
+                and isinstance(response.content, str)
+                and response.content.startswith("Error:")
+            ):
+                logger.error(
+                    "agent_failed_response",
+                    session_id=response.session_id,
+                    error=response.content,
+                )
+                sanitized_meta = dict(meta)
+                sanitized_meta["error"] = True
+                response = OutgoingMessage(
+                    session_id=response.session_id,
+                    content="Error: An internal error occurred while processing your message.",
+                    metadata=sanitized_meta,
+                )
             logger.info(
                 "agent_response_received",
                 session_id=response.session_id,

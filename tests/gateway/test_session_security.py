@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from omniagent.config.models import GatewayConfig, OmniAgentConfig
+from omniagent.agents.reflexion import ReflexionAgent
+from omniagent.config.models import AgentConfig, GatewayConfig, OmniAgentConfig
 from omniagent.gateway.server import GatewayServer
 from omniagent.gateway.session import (
     InvalidSessionIdError,
@@ -277,5 +278,47 @@ def test_router_sanitizes_internal_errors_and_rejects_non_string_message_content
                 assert "internal error" in ws_err["content"].lower()
 
             assert (await client.get("/api/sessions")).status == 200
+
+    asyncio.run(run())
+
+
+def test_real_reflexion_agent_failure_response_is_sanitized_by_router(tmp_path, monkeypatch):
+    """SESSION-05: failed AgentResult from real ReflexionAgent does not leak raw LLM exception text."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    async def run():
+        cfg = OmniAgentConfig(
+            work_dir=tmp_path,
+            api_key="sk-test-dummy",
+            agent=AgentConfig(reflexion_enabled=False, max_iterations=1),
+            gateway=GatewayConfig(require_auth=False),
+            enable_self_improving=False,
+        )
+        cfg.memory.enabled = False
+        cfg.sentinel.enabled = False
+        cfg.guardian.enabled = False
+
+        agent = ReflexionAgent(cfg, enable_security=False)
+
+        async def _exploding_llm(*_args, **_kwargs):
+            raise RuntimeError("secret-upstream-backend-token-leak")
+
+        agent.llm.chat = _exploding_llm
+
+        server = GatewayServer(cfg, agent=agent)
+        server.router.set_agent_handler(agent.handle_message)
+
+        async with TestClient(TestServer(server.app)) as client:
+            http_resp = await client.post("/message", json={"content": "hello"})
+            assert http_resp.status == 200
+            http_body = await http_resp.json()
+            assert "secret-upstream-backend-token-leak" not in http_body["content"]
+            assert "internal error" in http_body["content"].lower()
+
+            async with client.ws_connect("/ws") as ws:
+                await ws.send_json({"content": "hello ws"})
+                ws_body = await ws.receive_json()
+                assert "secret-upstream-backend-token-leak" not in ws_body["content"]
+                assert "internal error" in ws_body["content"].lower()
 
     asyncio.run(run())

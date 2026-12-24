@@ -30,12 +30,18 @@ def main(ctx: click.Context, config: Path) -> None:
     # Load config
     ctx.obj["config_path"] = str(config) if config else None
     ctx.obj["config_load_error"] = None
-    try:
-        ctx.obj["config"] = load_config(config)
-    except Exception as e:
-        click.echo(f"Error loading config: {e}", err=True)
-        ctx.obj["config_load_error"] = str(e)
+    if config is not None and (not config.exists() or not config.is_file()):
+        err_msg = f"Config file not found: {config}"
+        click.echo(f"Error loading config: {err_msg}", err=True)
+        ctx.obj["config_load_error"] = err_msg
         ctx.obj["config"] = get_default_config()
+    else:
+        try:
+            ctx.obj["config"] = load_config(config)
+        except Exception as e:
+            click.echo(f"Error loading config: {e}", err=True)
+            ctx.obj["config_load_error"] = str(e)
+            ctx.obj["config"] = get_default_config()
 
 
 @main.command()
@@ -161,8 +167,53 @@ def config(ctx: click.Context, output: Path) -> None:
     config_obj = ctx.obj["config"]
 
     if output:
-        # Save config to specified path
-        save_config(config_obj, output)
+        # Export config while preserving ${ENV_VAR} references and never dumping env-resolved secrets
+        import json
+        import yaml
+        from omniagent.config.loader import DEFAULT_CONFIG_PATH, _load_raw_config, deep_merge
+        from omniagent.gateway.api import _is_sensitive_key
+
+        def _strip_secrets(obj):
+            if isinstance(obj, dict):
+                return {k: _strip_secrets(v) for k, v in obj.items() if not _is_sensitive_key(k)}
+            if isinstance(obj, list):
+                return [_strip_secrets(item) for item in obj]
+            return obj
+
+        if ctx.obj.get("config_path") and ctx.obj.get("config_load_error"):
+            click.echo(
+                f"Cannot export config: failed to load --config {ctx.obj['config_path']}",
+                err=True,
+            )
+            ctx.exit(1)
+
+        raw_cfg_path = ctx.obj.get("config_path")
+        source_path = Path(raw_cfg_path) if raw_cfg_path else DEFAULT_CONFIG_PATH
+        if source_path.exists() and source_path.is_file():
+            raw_data = _load_raw_config(source_path)
+            includes = raw_data.pop("includes", [])
+            if isinstance(includes, list):
+                for inc in includes:
+                    if not isinstance(inc, str) or not inc:
+                        continue
+                    inc_path = Path(inc)
+                    if not inc_path.is_absolute():
+                        inc_path = (source_path.parent / inc).resolve()
+                    if inc_path.exists():
+                        raw_data = deep_merge(raw_data, _load_raw_config(inc_path))
+            export_data = raw_data
+        else:
+            export_data = _strip_secrets(config_obj.model_dump(mode="json"))
+
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if output.suffix.lower() in (".yaml", ".yml"):
+            with open(output, "w", encoding="utf-8") as f:
+                yaml.safe_dump(export_data, f, default_flow_style=False)
+        elif output.suffix.lower() == ".json":
+            with open(output, "w", encoding="utf-8") as f:
+                json.dump(export_data, f, indent=2)
+        else:
+            save_config(config_obj, output)
         click.echo(f"Config saved to: {output}")
     else:
         # Show current config

@@ -565,43 +565,97 @@ def test_unresolved_env_placeholder_auth_token_is_rejected(tmp_path, monkeypatch
         GatewayServer(loaded, config_path=cfg_path)
 
 
-def test_config_reload_updates_live_auth_policy_and_revokes_stale_sessions(tmp_path, monkeypatch):
-    """AUTH-09: POST /api/config/reload must atomically apply rotated auth_token and close old WS."""
+def test_config_reload_updates_live_auth_policy_and_revokes_all_stale_websockets(tmp_path, monkeypatch):
+    """AUTH-09: POST /api/config/reload revokes cookie AND Bearer WSs on token rotation or origin tightening."""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     cfg_path = tmp_path / "live_auth.yaml"
     cfg_path.write_text(
-        yaml.safe_dump({"gateway": {"auth_token": "old-token-111", "require_auth": True}}),
+        yaml.safe_dump(
+            {
+                "gateway": {
+                    "auth_token": "old-token-111",
+                    "require_auth": True,
+                    "allowed_origins": ["https://partner.example"],
+                }
+            }
+        ),
         encoding="utf-8",
     )
 
     async def run():
+        event_bus = EventBus()
+        approval_manager = ApprovalManager(storage_dir=tmp_path / "approvals")
+        fake_agent = SimpleNamespace(event_bus=event_bus, approval_manager=approval_manager)
         loaded = load_config(cfg_path)
-        server = GatewayServer(loaded, config_path=cfg_path)
+        server = GatewayServer(loaded, agent=fake_agent, config_path=cfg_path)
 
         async with TestClient(TestServer(server.app)) as client:
             old_headers = {"Authorization": "Bearer old-token-111"}
             new_headers = {"Authorization": "Bearer new-token-222"}
 
-            # Open a browser-session WS authenticated under the old token
+            # 1. Token rotation closes BOTH cookie WS AND Bearer WS
             assert (await client.post("/api/auth/login", json={"token": "old-token-111"})).status == 200
-            async with client.ws_connect("/ws") as old_cookie_ws:
-                # Rotate token on disk and trigger reload
+            async with client.ws_connect("/ws") as old_cookie_ws, client.ws_connect(
+                "/ws", headers=old_headers
+            ) as old_bearer_ws:
                 cfg_path.write_text(
-                    yaml.safe_dump({"gateway": {"auth_token": "new-token-222", "require_auth": True}}),
+                    yaml.safe_dump(
+                        {
+                            "gateway": {
+                                "auth_token": "new-token-222",
+                                "require_auth": True,
+                                "allowed_origins": ["https://partner.example"],
+                            }
+                        }
+                    ),
                     encoding="utf-8",
                 )
                 reload_resp = await client.post("/api/config/reload", headers=old_headers)
                 assert reload_resp.status == 200
 
-                # Old browser-session WS must be closed on token rotation
-                close_msg = await old_cookie_ws.receive(timeout=2.0)
-                assert close_msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED)
+                for stale_ws in (old_cookie_ws, old_bearer_ws):
+                    close_msg = await stale_ws.receive(timeout=2.0)
+                    assert close_msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED)
+                    if close_msg.type == aiohttp.WSMsgType.CLOSE:
+                        assert close_msg.data == 4401
 
-            # Old token is now rejected, new token is accepted
+            # Old token is rejected, new token is accepted
             assert (await client.get("/api/sessions", headers=old_headers)).status == 401
             assert (await client.get("/api/sessions", headers=new_headers)).status == 200
 
-            # Reloading a file with an unresolved placeholder fails cleanly without breaking live auth
+            # 2. Removing an allowed_origin closes existing WSs and blocks new requests from that origin
+            async with client.ws_connect(
+                "/ws",
+                headers={**new_headers, "Origin": "https://partner.example"},
+            ) as partner_ws:
+                cfg_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "gateway": {
+                                "auth_token": "new-token-222",
+                                "require_auth": True,
+                                "allowed_origins": [],
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                reload_resp2 = await client.post("/api/config/reload", headers=new_headers)
+                assert reload_resp2.status == 200
+
+                close_msg = await partner_ws.receive(timeout=2.0)
+                assert close_msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED)
+                if close_msg.type == aiohttp.WSMsgType.CLOSE:
+                    assert close_msg.data == 4401
+
+            assert (
+                await client.get(
+                    "/api/sessions",
+                    headers={**new_headers, "Origin": "https://partner.example"},
+                )
+            ).status == 403
+
+            # 3. Reloading an unresolved placeholder fails cleanly without breaking live auth
             cfg_path.write_text(
                 yaml.safe_dump({"gateway": {"auth_token": "${UNSET_VAR}", "require_auth": True}}),
                 encoding="utf-8",
@@ -613,20 +667,56 @@ def test_config_reload_updates_live_auth_policy_and_revokes_stale_sessions(tmp_p
     asyncio.run(run())
 
 
-def test_cli_config_export_does_not_leak_env_gateway_token_and_serve_aborts_on_bad_config(tmp_path, monkeypatch):
-    """CONFIG-06 & CONFIG-07: CLI export never persists OMNIAGENT_GATEWAY_TOKEN; serve aborts on bad --config."""
+def test_cli_config_export_preserves_env_refs_and_serve_aborts_on_missing_or_bad_config(tmp_path, monkeypatch):
+    """CONFIG-06 & CONFIG-07: CLI export preserves ${ENV_VAR} (including includes); serve aborts on missing/bad --config."""
     monkeypatch.setenv("OMNIAGENT_GATEWAY_TOKEN", "super-secret-env-token-xyz")
-    out_file = tmp_path / "exported.yaml"
+    monkeypatch.setenv("OMNIAGENT_API_KEY", "sk-env-api-key-999")
+    monkeypatch.setenv("TEST_DISCORD_EXPORT_TOKEN", "discord-export-secret-888")
 
     runner = CliRunner()
-    res = runner.invoke(cli_main, ["config", "--output", str(out_file)])
-    assert res.exit_code == 0, res.output
-    exported_text = out_file.read_text(encoding="utf-8")
-    assert "super-secret-env-token-xyz" not in exported_text
 
-    # Explicitly passed broken --config must abort `serve` instead of falling back to default config
+    # 1. Default export (no source file) never dumps env tokens
+    out_default = tmp_path / "exported_default.yaml"
+    res = runner.invoke(cli_main, ["config", "--output", str(out_default)])
+    assert res.exit_code == 0, res.output
+    exported_default = out_default.read_text(encoding="utf-8")
+    assert "super-secret-env-token-xyz" not in exported_default
+    assert "sk-env-api-key-999" not in exported_default
+
+    # 2. Explicit --config with ${ENV_VAR} and includes preserves placeholders verbatim
+    inc_cfg = tmp_path / "inc.yaml"
+    inc_cfg.write_text(
+        yaml.safe_dump({"channels": {"discord": {"enabled": True, "bot_token": "${TEST_DISCORD_EXPORT_TOKEN}"}}}),
+        encoding="utf-8",
+    )
+    src_cfg = tmp_path / "src.yaml"
+    src_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "includes": ["inc.yaml"],
+                "gateway": {"auth_token": "${OMNIAGENT_GATEWAY_TOKEN}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_from_src = tmp_path / "exported_from_src.yaml"
+    res2 = runner.invoke(cli_main, ["--config", str(src_cfg), "config", "--output", str(out_from_src)])
+    assert res2.exit_code == 0, res2.output
+    exported_src = out_from_src.read_text(encoding="utf-8")
+    assert "${OMNIAGENT_GATEWAY_TOKEN}" in exported_src
+    assert "${TEST_DISCORD_EXPORT_TOKEN}" in exported_src
+    assert "super-secret-env-token-xyz" not in exported_src
+    assert "discord-export-secret-888" not in exported_src
+
+    # 3. Explicitly passed malformed --config aborts `serve`
     broken_cfg = tmp_path / "broken.yaml"
     broken_cfg.write_text("not: [valid: yaml", encoding="utf-8")
-    res_serve = runner.invoke(cli_main, ["--config", str(broken_cfg), "serve"])
-    assert res_serve.exit_code != 0
-    assert "Aborting gateway startup" in res_serve.output
+    res_serve_bad = runner.invoke(cli_main, ["--config", str(broken_cfg), "serve"])
+    assert res_serve_bad.exit_code != 0
+    assert "Aborting gateway startup" in res_serve_bad.output
+
+    # 4. Explicitly passed nonexistent --config aborts `serve` before starting GatewayServer
+    missing_cfg = tmp_path / "does_not_exist.yaml"
+    res_serve_missing = runner.invoke(cli_main, ["--config", str(missing_cfg), "serve"])
+    assert res_serve_missing.exit_code != 0
+    assert "Aborting gateway startup" in res_serve_missing.output

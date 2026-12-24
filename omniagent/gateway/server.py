@@ -137,9 +137,10 @@ class GatewayServer:
         self.port = config.gateway.port
         self._start_time = time.time()
 
-        # Separate revocable browser sessions & single-use bootstrap login codes
+        # Separate revocable browser sessions, bootstrap login codes, and policy epoch
         self._browser_sessions: Dict[str, float] = {}
         self._bootstrap_codes: Dict[str, float] = {}
+        self._policy_epoch: int = 0
 
         # Authentication and Origin/Host policy
         self.require_auth: bool = True
@@ -163,9 +164,10 @@ class GatewayServer:
         self.channel_manager = None
         self.message_bus = None
 
-        # WebSocket connections (and optional bound browser session token per connection)
+        # WebSocket connections, bound browser sessions, and policy epoch at handshake
         self.connections: Dict[int, web.WebSocketResponse] = {}
         self.connection_sessions: Dict[int, Optional[str]] = {}
+        self.connection_policy_epochs: Dict[int, int] = {}
 
         # Application
         self.app = web.Application(middlewares=[self._security_middleware])
@@ -199,10 +201,14 @@ class GatewayServer:
         if agent is not None:
             self._setup_approval_events(agent)
 
-    def _apply_auth_policy(self, config: OmniAgentConfig, preserve_auto_token: bool) -> Tuple[bool, Optional[str]]:
+    def _apply_auth_policy(
+        self,
+        config: OmniAgentConfig,
+        preserve_auto_token: bool,
+    ) -> Tuple[bool, Optional[str], Set[str], Set[str]]:
         """Validate and apply gateway auth/Origin/Host policy atomically.
 
-        Returns (prev_require_auth, prev_auth_token) for session revocation checks.
+        Returns previous (require_auth, auth_token, allowed_origins, trusted_hosts).
         """
         new_require_auth = bool(getattr(config.gateway, "require_auth", True))
         raw_cfg_token = getattr(config.gateway, "auth_token", None)
@@ -251,17 +257,36 @@ class GatewayServer:
 
         prev_require_auth = self.require_auth
         prev_auth_token = self.auth_token
+        prev_allowed_origins = set(self.allowed_origins)
+        prev_trusted_hosts = set(self.trusted_hosts)
 
         self.require_auth = new_require_auth
         self.auth_token = new_token
         self._token_auto_generated = new_auto
         self.allowed_origins = new_allowed_origins
         self.trusted_hosts = new_trusted_hosts
-        return prev_require_auth, prev_auth_token
+        return prev_require_auth, prev_auth_token, prev_allowed_origins, prev_trusted_hosts
+
+    async def _close_all_websockets(self, reason: bytes = b"Auth policy reloaded") -> None:
+        """Close every live WebSocket connection (both browser-session and Bearer-authenticated)."""
+        for conn_id, ws in list(self.connections.items()):
+            self.connections.pop(conn_id, None)
+            self.connection_sessions.pop(conn_id, None)
+            self.connection_policy_epochs.pop(conn_id, None)
+            if not ws.closed:
+                try:
+                    await ws.close(code=4401, message=reason)
+                except Exception:
+                    pass
 
     async def _reload_auth_policy(self, new_config: OmniAgentConfig) -> None:
-        """Atomically refresh gateway auth/Origin/Host policy on config reload."""
-        prev_require_auth, prev_auth_token = self._apply_auth_policy(
+        """Atomically refresh gateway auth/Origin/Host policy and revoke stale WebSockets."""
+        (
+            prev_require_auth,
+            prev_auth_token,
+            prev_allowed_origins,
+            prev_trusted_hosts,
+        ) = self._apply_auth_policy(
             new_config,
             preserve_auto_token=True,
         )
@@ -269,22 +294,14 @@ class GatewayServer:
 
         token_changed = prev_auth_token != self.auth_token
         auth_tightened = (not prev_require_auth) and self.require_auth
-        if token_changed or auth_tightened:
-            active_sessions = list(self._browser_sessions.keys())
+        origins_tightened = bool(prev_allowed_origins - self.allowed_origins)
+        hosts_tightened = bool(prev_trusted_hosts - self.trusted_hosts)
+
+        if token_changed or auth_tightened or origins_tightened or hosts_tightened:
+            self._policy_epoch += 1
             self._browser_sessions.clear()
             self._bootstrap_codes.clear()
-            for sess in active_sessions:
-                await self._close_session_websockets(sess, reason=b"Auth policy reloaded")
-            if auth_tightened:
-                for conn_id, ws in list(self.connections.items()):
-                    if self.connection_sessions.get(conn_id) is None:
-                        self.connections.pop(conn_id, None)
-                        self.connection_sessions.pop(conn_id, None)
-                        if not ws.closed:
-                            try:
-                                await ws.close(code=4401, message=b"Authentication enabled")
-                            except Exception:
-                                pass
+            await self._close_all_websockets(reason=b"Auth policy reloaded")
 
     @staticmethod
     def _extract_message_fields(payload: dict) -> Tuple[Optional[str], str, str, str, dict]:
@@ -373,6 +390,7 @@ class GatewayServer:
                 ws = self.connections.get(conn_id)
                 self.connections.pop(conn_id, None)
                 self.connection_sessions.pop(conn_id, None)
+                self.connection_policy_epochs.pop(conn_id, None)
                 if ws is not None and not ws.closed:
                     try:
                         await ws.close(code=4401, message=reason)
@@ -633,16 +651,21 @@ class GatewayServer:
         ws = web.WebSocketResponse()
         await ws.prepare(request)
 
-        # Generate connection ID and bind browser session if cookie-authenticated
+        # Generate connection ID, bind browser session, and record current policy epoch
         connection_id = id(ws)
         bound_session = request.get("bound_browser_session")
+        conn_epoch = self._policy_epoch
         self.connections[connection_id] = ws
         self.connection_sessions[connection_id] = bound_session
+        self.connection_policy_epochs[connection_id] = conn_epoch
 
         logger.info("websocket_connected", connection_id=connection_id)
 
         try:
             async for msg in ws:
+                if conn_epoch != self._policy_epoch:
+                    await ws.close(code=4401, message=b"Auth policy reloaded")
+                    break
                 if bound_session is not None and not self._is_valid_browser_session(bound_session):
                     await ws.close(code=4401, message=b"Session expired")
                     break
@@ -657,6 +680,7 @@ class GatewayServer:
         finally:
             self.connections.pop(connection_id, None)
             self.connection_sessions.pop(connection_id, None)
+            self.connection_policy_epochs.pop(connection_id, None)
             logger.info("websocket_disconnected", connection_id=connection_id)
 
         return ws
@@ -891,13 +915,18 @@ class GatewayServer:
     async def _broadcast_to_authorized_websockets(self, payload: dict) -> None:
         """Broadcast *payload* only to live, still-authorized WebSocket clients."""
         for conn_id, ws in list(self.connections.items()):
+            conn_epoch = self.connection_policy_epochs.get(conn_id)
             bound_session = self.connection_sessions.get(conn_id)
-            if bound_session is not None and not self._is_valid_browser_session(bound_session):
+            policy_stale = conn_epoch is not None and conn_epoch != self._policy_epoch
+            session_expired = bound_session is not None and not self._is_valid_browser_session(bound_session)
+            if policy_stale or session_expired:
                 self.connections.pop(conn_id, None)
                 self.connection_sessions.pop(conn_id, None)
+                self.connection_policy_epochs.pop(conn_id, None)
                 if not ws.closed:
                     try:
-                        await ws.close(code=4401, message=b"Session expired")
+                        reason = b"Auth policy reloaded" if policy_stale else b"Session expired"
+                        await ws.close(code=4401, message=reason)
                     except Exception:
                         pass
                 continue
