@@ -1,13 +1,18 @@
 """REST API handlers for OmniAgent gateway."""
 
+import json
+import os
+import re
+import secrets
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+import yaml
 from aiohttp import web
 
-from omniagent.config.loader import DEFAULT_CONFIG_PATH, deep_merge, load_config, save_config
+from omniagent.config.loader import DEFAULT_CONFIG_PATH, deep_merge, load_config
 from omniagent.gateway.session import InvalidSessionIdError, validate_session_id
 from omniagent.infra import get_logger
 from omniagent.config.models import OmniAgentConfig
@@ -19,41 +24,230 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# ── Sensitive field masking ────────────────────────────────────
+# ── Sensitive field masking & write protection ─────────────────
 
-_SENSITIVE_FIELDS = {"api_key", "openai_api_key", "anthropic_api_key"}
+_SENSITIVE_FIELDS = {
+    "api_key",
+    "openai_api_key",
+    "anthropic_api_key",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "private_key",
+    "encrypt_key",
+    "access_key",
+    "secret_key",
+    "credential",
+    "credentials",
+    "authorization",
+    "x_api_key",
+    "cookie",
+    "set_cookie",
+    "auth_header",
+    "bearer",
+}
+
+_SENSITIVE_SUFFIXES = (
+    "_api_key",
+    "_token",
+    "_secret",
+    "_password",
+    "_passwd",
+    "_private_key",
+    "_encrypt_key",
+    "_access_key",
+    "_secret_key",
+    "_credential",
+    "_credentials",
+)
+
+_PROTECTED_EXACT_PART_TUPLES = frozenset(
+    {
+        ("includes",),
+        ("work_dir",),
+        ("agent", "api_url"),
+        ("gateway", "auth_token"),
+        ("gateway", "require_auth"),
+        ("gateway", "allowed_origins"),
+        ("gateway", "trusted_hosts"),
+        ("rl", "sglang_router_ip"),
+        ("rl", "sglang_router_port"),
+    }
+)
+
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
+_ENV_SUBSTITUTION_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}")
 
 
-def _mask_sensitive_fields(data: dict) -> None:
-    """Mask sensitive fields in a config dict (in-place)."""
-    for name in _SENSITIVE_FIELDS:
-        if name in data and data[name]:
-            val = data[name]
-            if isinstance(val, str) and len(val) > 4:
-                data[name] = val[:4] + "****"
+def _is_sensitive_key(name: str) -> bool:
+    """Return True if a config key represents a credential or secret."""
+    if not isinstance(name, str):
+        return False
+    normalized = name.strip().lower().replace("-", "_")
+    if not normalized:
+        return False
+    return normalized in _SENSITIVE_FIELDS or normalized.endswith(_SENSITIVE_SUFFIXES)
+
+
+def _is_protected_config_parts(parts: Tuple[str, ...]) -> bool:
+    """Return True if structured path *parts* controls loading, auth policy, or credential routing."""
+    if parts in _PROTECTED_EXACT_PART_TUPLES:
+        return True
+    if len(parts) == 3 and parts[0] in ("providers", "agents") and parts[2] == "api_url":
+        return True
+    if len(parts) == 3 and parts[0] == "channels" and parts[2] == "outbound_url":
+        return True
+    return False
+
+
+def _format_parts(parts: Tuple[str, ...]) -> str:
+    return ".".join(parts)
+
+
+def _mask_secret_value(_val: object) -> str:
+    """Return a constant mask so no secret prefix or length is disclosed."""
+    return "****"
+
+
+def _mask_url_userinfo(value: str) -> str:
+    """Redact userinfo (user:pass@) embedded in URL strings."""
+    return _URL_USERINFO_RE.sub(r"\1****@", value)
+
+
+def _mask_sensitive_fields(data: object) -> None:
+    """Recursively mask sensitive fields and URL credentials in-place."""
+    if isinstance(data, dict):
+        for key, val in list(data.items()):
+            if _is_sensitive_key(key):
+                if val is not None and val != "":
+                    data[key] = _mask_secret_value(val)
+            elif isinstance(val, str):
+                data[key] = _mask_url_userinfo(val)
             else:
-                data[name] = "****"
-    # Mask provider-level api_keys
-    providers = data.get("providers")
-    if isinstance(providers, dict):
-        for pval in providers.values():
-            if isinstance(pval, dict) and pval.get("api_key"):
-                key = pval["api_key"]
-                pval["api_key"] = key[:4] + "****" if len(key) > 4 else "****"
+                _mask_sensitive_fields(val)
+    elif isinstance(data, list):
+        for idx, item in enumerate(data):
+            if isinstance(item, str):
+                data[idx] = _mask_url_userinfo(item)
+            else:
+                _mask_sensitive_fields(item)
 
 
-def _contains_sensitive(updates: dict) -> List[str]:
-    """Return list of sensitive field paths found in updates dict."""
-    found = []
-    for name in _SENSITIVE_FIELDS:
-        if name in updates:
-            found.append(name)
-    providers = updates.get("providers")
-    if isinstance(providers, dict):
-        for pname, pval in providers.items():
-            if isinstance(pval, dict) and "api_key" in pval:
-                found.append(f"providers.{pname}.api_key")
+def _contains_sensitive(updates: object, parts: Tuple[str, ...] = ()) -> List[str]:
+    """Recursively return paths of sensitive fields or credential-bearing URLs in updates."""
+    found: List[str] = []
+    if isinstance(updates, dict):
+        for key, val in updates.items():
+            cur = parts + (str(key),)
+            if _is_sensitive_key(key):
+                found.append(_format_parts(cur))
+            elif isinstance(val, str) and _URL_USERINFO_RE.search(val):
+                found.append(_format_parts(cur))
+            else:
+                found.extend(_contains_sensitive(val, parts=cur))
+    elif isinstance(updates, list):
+        for idx, item in enumerate(updates):
+            cur = parts + (f"[{idx}]",)
+            if isinstance(item, str) and _URL_USERINFO_RE.search(item):
+                found.append(_format_parts(cur))
+            else:
+                found.extend(_contains_sensitive(item, parts=cur))
     return found
+
+
+def _contains_protected_paths(updates: object, parts: Tuple[str, ...] = ()) -> List[str]:
+    """Recursively check structured path tuples for API-protected configuration fields."""
+    found: List[str] = []
+    if isinstance(updates, dict):
+        for key, val in updates.items():
+            cur = parts + (str(key),)
+            if _is_protected_config_parts(cur):
+                found.append(_format_parts(cur))
+            else:
+                found.extend(_contains_protected_paths(val, parts=cur))
+    elif isinstance(updates, list):
+        for idx, item in enumerate(updates):
+            cur = parts + (f"[{idx}]",)
+            found.extend(_contains_protected_paths(item, parts=cur))
+    return found
+
+
+def _contains_env_substitution(updates: object, parts: Tuple[str, ...] = ()) -> List[str]:
+    """Return paths containing ${VAR} environment substitution expressions."""
+    found: List[str] = []
+    if isinstance(updates, dict):
+        for key, val in updates.items():
+            found.extend(_contains_env_substitution(val, parts=parts + (str(key),)))
+    elif isinstance(updates, list):
+        for idx, item in enumerate(updates):
+            found.extend(_contains_env_substitution(item, parts=parts + (f"[{idx}]",)))
+    elif isinstance(updates, str) and _ENV_SUBSTITUTION_RE.search(updates):
+        found.append(_format_parts(parts) or "<root>")
+    return found
+
+
+def _collect_sensitive_values(data: object, parts: Tuple[str, ...] = ()) -> Dict[Tuple[str, ...], Any]:
+    """Collect a map of structural path tuple -> raw value for all secrets and credential URLs."""
+    collected: Dict[Tuple[str, ...], Any] = {}
+    if isinstance(data, dict):
+        for key, val in data.items():
+            cur = parts + (str(key),)
+            if _is_sensitive_key(key):
+                if val is not None and val != "":
+                    collected[cur] = val
+            elif isinstance(val, str):
+                if _URL_USERINFO_RE.search(val):
+                    collected[cur] = val
+            else:
+                collected.update(_collect_sensitive_values(val, parts=cur))
+    elif isinstance(data, list):
+        for idx, item in enumerate(data):
+            cur = parts + (f"[{idx}]",)
+            if isinstance(item, str):
+                if _URL_USERINFO_RE.search(item):
+                    collected[cur] = item
+            else:
+                collected.update(_collect_sensitive_values(item, parts=cur))
+    return collected
+
+
+def _persist_config_patch(config_path: Path, updates: dict) -> None:
+    """Atomically persist validated config updates without materializing env-derived secrets."""
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = config_path.suffix.lower()
+    if suffix not in (".yaml", ".yml", ".json"):
+        raise ValueError(f"Unsupported config format: {config_path.suffix}")
+
+    if config_path.exists():
+        with open(config_path, "r", encoding="utf-8") as f:
+            raw_disk = yaml.safe_load(f) if suffix in (".yaml", ".yml") else json.load(f)
+        if raw_disk is None:
+            raw_disk = {}
+        if not isinstance(raw_disk, dict):
+            raise ValueError("Existing config file does not contain a mapping")
+        to_write = deep_merge(raw_disk, updates)
+    else:
+        to_write = dict(updates)
+
+    tmp_path = config_path.parent / f".{config_path.name}.{secrets.token_hex(8)}.tmp"
+    create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(tmp_path), create_flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            if suffix in (".yaml", ".yml"):
+                yaml.safe_dump(to_write, f, default_flow_style=False)
+            else:
+                json.dump(to_write, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(str(tmp_path), str(config_path))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 # ── API Context ────────────────────────────────────────────────
@@ -67,6 +261,7 @@ class APIContext:
     session_manager: Optional["SessionManager"] = None
     config: Optional["OmniAgentConfig"] = None
     channel_manager: Optional["ChannelManager"] = None
+    config_path: Optional[Path] = None
     start_time: float = field(default_factory=time.time)
 
 
@@ -98,7 +293,7 @@ async def update_config(request: web.Request) -> web.Response:
     if not isinstance(updates, dict):
         return web.json_response({"error": "Body must be a JSON object"}, status=400)
 
-    # Reject sensitive fields
+    # Reject sensitive fields, protected structural paths, and env-var substitution syntax
     sensitive = _contains_sensitive(updates)
     if sensitive:
         return web.json_response(
@@ -106,28 +301,85 @@ async def update_config(request: web.Request) -> web.Response:
             status=400,
         )
 
-    # Deep merge
+    protected = _contains_protected_paths(updates)
+    if protected:
+        return web.json_response(
+            {"error": f"Cannot update protected config fields via API: {', '.join(protected)}"},
+            status=400,
+        )
+
+    env_refs = _contains_env_substitution(updates)
+    if env_refs:
+        return web.json_response(
+            {"error": f"Environment variable references are not allowed via API: {', '.join(env_refs)}"},
+            status=400,
+        )
+
     current = ctx.config.model_dump(mode="json")
+
+    # Guard against changing gateway bind host/port via API
+    gw_updates = updates.get("gateway")
+    if isinstance(gw_updates, dict):
+        cur_gw = current.get("gateway", {})
+        for bind_field in ("host", "port"):
+            if bind_field in gw_updates and gw_updates[bind_field] != cur_gw.get(bind_field):
+                return web.json_response(
+                    {"error": f"Cannot change gateway.{bind_field} via API"},
+                    status=400,
+                )
+
+    # Guard against switching agent.model_provider when fallback top-level credentials would reroute
+    agent_updates = updates.get("agent")
+    if isinstance(agent_updates, dict) and "model_provider" in agent_updates:
+        new_provider = agent_updates["model_provider"]
+        cur_provider = current.get("agent", {}).get("model_provider")
+        if new_provider != cur_provider:
+            has_fallback_key = bool(
+                current.get("api_key")
+                or current.get("openai_api_key")
+                or current.get("anthropic_api_key")
+            )
+            providers_map = current.get("providers") or {}
+            target_provider_cfg = providers_map.get(new_provider) if isinstance(providers_map, dict) else None
+            has_own_key = isinstance(target_provider_cfg, dict) and bool(target_provider_cfg.get("api_key"))
+            if new_provider == "custom" or (has_fallback_key and not has_own_key):
+                return web.json_response(
+                    {"error": "Cannot switch agent.model_provider via API when fallback credentials would be rerouted"},
+                    status=400,
+                )
+
+    # Deep merge and verify no protected secret was dropped or altered via parent update
+    before_secrets = _collect_sensitive_values(current)
     merged = deep_merge(current, updates)
 
     try:
         new_config = OmniAgentConfig(**merged)
     except Exception as e:
-        return web.json_response({"error": f"Invalid config: {e}"}, status=400)
+        logger.warning("config_validation_error", error=str(e))
+        return web.json_response({"error": "Invalid configuration"}, status=400)
 
-    # Save to disk
+    after_dump = new_config.model_dump(mode="json")
+    after_secrets = _collect_sensitive_values(after_dump)
+    if before_secrets != after_secrets:
+        return web.json_response(
+            {"error": "Cannot remove or modify sensitive fields via parent config update"},
+            status=400,
+        )
+
+    # Atomically save to disk preserving source references without materializing env secrets
+    target_path = ctx.config_path or DEFAULT_CONFIG_PATH
     try:
-        save_config(new_config)
+        _persist_config_patch(target_path, updates)
     except Exception as e:
         logger.error("config_save_error", error=str(e))
-        return web.json_response({"error": f"Failed to save config: {e}"}, status=500)
+        return web.json_response({"error": "Failed to save configuration"}, status=500)
 
     # Update in-memory
     ctx.config = new_config
     if ctx.agent is not None:
         ctx.agent.config = new_config
 
-    result = new_config.model_dump(mode="json")
+    result = after_dump
     _mask_sensitive_fields(result)
     return web.json_response({"status": "updated", "config": result})
 
@@ -138,10 +390,12 @@ async def reload_config_handler(request: web.Request) -> web.Response:
     if ctx.config is None:
         return web.json_response({"error": "Config not loaded"}, status=503)
 
+    target_path = ctx.config_path or DEFAULT_CONFIG_PATH
     try:
-        reloaded = load_config(DEFAULT_CONFIG_PATH)
+        reloaded = load_config(target_path)
     except Exception as e:
-        return web.json_response({"error": f"Failed to reload: {e}"}, status=500)
+        logger.error("config_reload_error", error=str(e))
+        return web.json_response({"error": "Failed to reload configuration"}, status=500)
 
     ctx.config = reloaded
     if ctx.agent is not None:

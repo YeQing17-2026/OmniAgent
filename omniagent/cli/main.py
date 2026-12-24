@@ -93,7 +93,12 @@ def serve(ctx: click.Context, host: str, port: int, verbose: bool) -> None:
     agent = ReflexionAgent(config)
 
     # Create and run server
-    server = GatewayServer(config, agent=agent)
+    raw_config_path = ctx.obj.get("config_path")
+    server = GatewayServer(
+        config,
+        agent=agent,
+        config_path=Path(raw_config_path) if raw_config_path else None,
+    )
 
     # Set agent handler
     async def agent_handler(message):
